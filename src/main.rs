@@ -3,13 +3,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "kanban")]
+#[command(name = "kanban", version)]
 struct Cli {
     /// Workspace root (the .kanban directory). Defaults to ~/.kanban.
     #[arg(long, global = true)]
     root: Option<PathBuf>,
+    /// With no command, does `start`.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -21,11 +22,14 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:7777")]
         addr: SocketAddr,
     },
-    /// Run the daemon and the terminal UI together; the daemon stops when the UI exits.
+    /// Run the terminal UI, starting the daemon in the background if it isn't
+    /// running. The daemon keeps running after the UI exits. The default command.
     Start {
         #[arg(long, default_value = "127.0.0.1:7777")]
         addr: SocketAddr,
     },
+    /// Stop the background daemon.
+    Stop,
     /// Launch the terminal UI (connects to a running daemon).
     Tui {
         #[arg(long, default_value = "http://127.0.0.1:7777")]
@@ -61,7 +65,10 @@ fn main() -> anyhow::Result<()> {
         Some(root) => root,
         None => default_root()?,
     };
-    match cli.command {
+    let command = cli.command.unwrap_or(Command::Start {
+        addr: kanban::controller::server::DEFAULT_ADDR.parse()?,
+    });
+    match command {
         Command::Init => {
             kanban::controller::store::init_workspace(&root)?;
             println!("initialized workspace at {}", root.display());
@@ -72,6 +79,16 @@ fn main() -> anyhow::Result<()> {
             rt.block_on(kanban::controller::server::serve(root, addr))
         }
         Command::Start { addr } => kanban::start::run(&root, addr),
+        Command::Stop => {
+            let addr = kanban::controller::server::daemon_addr(&root);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            if rt.block_on(kanban::controller::server::shutdown(&addr))? {
+                println!("stopped daemon on {addr}");
+            } else {
+                println!("no daemon running on {addr}");
+            }
+            Ok(())
+        }
         Command::Tui { daemon } => {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             rt.block_on(kanban::tui::run::run(daemon))

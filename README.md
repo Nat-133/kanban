@@ -92,11 +92,17 @@ machines), survive a `--resume`, and are dropped with `work/` when the card is a
 cargo build --release
 
 kanban init                # create the workspace layout and a default board
-kanban start               # run the daemon and the TUI together (daemon logs to ~/.kanban/daemon.log)
-kanban daemon              # run the controller (default 127.0.0.1:7777)
+kanban                     # same as `kanban start`
+kanban start               # open the TUI, starting the daemon in the background if needed
+kanban stop                # stop the background daemon
+kanban daemon              # run the controller in the foreground (default 127.0.0.1:7777)
 kanban tui                 # attach the terminal UI to a running daemon
 kanban activity            # human-involvement log: interruptions, steers, profile changes
 ```
+
+`kanban start` leaves the daemon running when the TUI exits, so agents keep reporting
+while the board is closed and the next start attaches immediately. It logs to
+`~/.kanban/daemon.log`. Run `kanban stop` to end it, for example after rebuilding.
 
 The workspace lives at `~/.kanban` wherever you run from; every command takes
 `--root <dir>` to use another one.

@@ -74,14 +74,56 @@ pub async fn poke(addr: &str, id: TaskId) -> anyhow::Result<()> {
 struct AppState {
     ws: Workspace,
     changes: broadcast::Sender<()>,
+    stop: std::sync::Arc<tokio::sync::Notify>,
 }
 
 pub fn router(ws: Workspace, changes: broadcast::Sender<()>) -> Router {
+    router_with_stop(ws, changes, Default::default())
+}
+
+/// The router, with `/v1/shutdown` wired to `stop` so whoever serves it can exit.
+fn router_with_stop(
+    ws: Workspace,
+    changes: broadcast::Sender<()>,
+    stop: std::sync::Arc<tokio::sync::Notify>,
+) -> Router {
     Router::new()
         .route("/v1/intent", post(handle_intent))
         .route("/v1/wake", post(handle_wake))
         .route("/v1/events", get(sse_events))
-        .with_state(AppState { ws, changes })
+        .route("/v1/shutdown", post(handle_shutdown))
+        .with_state(AppState { ws, changes, stop })
+}
+
+/// Ask the daemon to exit. Used by `kanban stop`: `kanban start` leaves the daemon
+/// running in the background, so this is how it is stopped without hunting for a pid.
+///
+/// The exit is deferred a moment so this response is sent before the server goes.
+/// State is all on disk, so stopping mid-reconcile loses nothing.
+async fn handle_shutdown(State(state): State<AppState>) -> Json<Response> {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        state.stop.notify_one();
+    });
+    Json(Response::Ok { task: None })
+}
+
+/// Ask the daemon at `addr` to exit and wait until it has stopped listening.
+/// Returns false if no daemon was listening there.
+pub async fn shutdown(addr: &str) -> anyhow::Result<bool> {
+    let sent = reqwest::Client::new().post(format!("http://{addr}/v1/shutdown")).send().await;
+    match sent {
+        Err(e) if e.is_connect() => return Ok(false),
+        other => { other?.error_for_status()?; }
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::net::TcpStream::connect(addr).await.is_ok() {
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("daemon at {addr} is still listening after a shutdown request");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Ok(true)
 }
 
 /// Doorbell handler: re-read one session's state, move its card to match, and
@@ -134,7 +176,8 @@ async fn sse_events(
     Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
 }
 
-/// Bind and serve until the process is stopped. Used by `kanban daemon`.
+/// Bind and serve until the process is stopped or `/v1/shutdown` is called.
+/// Used by `kanban daemon`.
 pub async fn serve(root: PathBuf, addr: std::net::SocketAddr) -> anyhow::Result<()> {
     // Fail fast with a clear message rather than binding the port and serving
     // ENOENT on every request (e.g. when launched from the wrong directory).
@@ -191,7 +234,13 @@ pub async fn serve(root: PathBuf, addr: std::net::SocketAddr) -> anyhow::Result<
     // Publish where we're listening so agents can poke us.
     write_daemon_addr(&root, bound)?;
     tracing::info!(addr = %bound, "controller listening");
-    axum::serve(listener, router(ws, tx)).await?;
+    let stop = std::sync::Arc::new(tokio::sync::Notify::new());
+    // Not graceful shutdown: that waits for open connections, and a TUI's event
+    // stream never ends. Dropping the server closes them; nothing lives in memory.
+    tokio::select! {
+        r = axum::serve(listener, router_with_stop(ws, tx, stop.clone())) => r?,
+        () = stop.notified() => tracing::info!("shutdown requested; exiting"),
+    }
     Ok(())
 }
 
@@ -199,6 +248,24 @@ pub async fn serve(root: PathBuf, addr: std::net::SocketAddr) -> anyhow::Result<
 mod tests {
     use super::*;
     use crate::model::proto::{Intent, Response};
+
+    #[tokio::test]
+    async fn shutdown_stops_a_serving_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".kanban");
+        crate::controller::store::init_workspace(&root).unwrap();
+        let server = tokio::spawn(serve(root.clone(), "127.0.0.1:0".parse().unwrap()));
+        let addr = loop {
+            if let Some(a) = read_daemon_addr(&root) { break a; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        // An open event stream must not hold the daemon up.
+        let _sse = reqwest::get(format!("http://{addr}/v1/events")).await.unwrap();
+        assert!(shutdown(&addr).await.unwrap(), "a daemon was listening");
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await.expect("serve returns").unwrap().unwrap();
+        assert!(!shutdown(&addr).await.unwrap(), "nothing left to stop");
+    }
 
     #[test]
     fn daemon_addr_round_trips() {

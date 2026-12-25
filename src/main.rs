@@ -5,9 +5,9 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "kanban")]
 struct Cli {
-    /// Workspace root (the .kanban directory).
-    #[arg(long, default_value = ".kanban", global = true)]
-    root: PathBuf,
+    /// Workspace root (the .kanban directory). Defaults to ~/.kanban.
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -57,24 +57,28 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
+    let root = match cli.root {
+        Some(root) => root,
+        None => default_root()?,
+    };
     match cli.command {
         Command::Init => {
-            kanban::controller::store::init_workspace(&cli.root)?;
-            println!("initialized workspace at {}", cli.root.display());
+            kanban::controller::store::init_workspace(&root)?;
+            println!("initialized workspace at {}", root.display());
             Ok(())
         }
         Command::Daemon { addr } => {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-            rt.block_on(kanban::controller::server::serve(cli.root, addr))
+            rt.block_on(kanban::controller::server::serve(root, addr))
         }
-        Command::Start { addr } => kanban::start::run(&cli.root, addr),
+        Command::Start { addr } => kanban::start::run(&root, addr),
         Command::Tui { daemon } => {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             rt.block_on(kanban::tui::run::run(daemon))
         }
         Command::Activity => {
             use kanban::controller::activity::ActivityKind;
-            let evs = kanban::controller::activity::load(&cli.root)?;
+            let evs = kanban::controller::activity::load(&root)?;
             for e in &evs {
                 let kind = match &e.kind {
                     ActivityKind::Interruption { reason } => format!("interruption ({reason:?})"),
@@ -98,7 +102,7 @@ fn main() -> anyhow::Result<()> {
         Command::Agent { session, command } => {
             let id: kanban::model::TaskId = session.parse()
                 .map_err(|_| anyhow::anyhow!("invalid --session task id: {session}"))?;
-            let code = kanban::agent::supervise::run(&cli.root, id, &command)?;
+            let code = kanban::agent::supervise::run(&root, id, &command)?;
             std::process::exit(code);
         }
         Command::Hook { event, session } => {
@@ -110,7 +114,15 @@ fn main() -> anyhow::Result<()> {
             // No doorbell: the agent owns state and pokes when it changes. A hook
             // only records the activity log and the session metadata, neither of
             // which the board renders.
-            kanban::controller::events::record_hook(&cli.root, id, &event, &buf)
+            kanban::controller::events::record_hook(&root, id, &event, &buf)
         }
     }
+}
+
+/// One board per user, wherever the command is run from: `~/.kanban`.
+fn default_root() -> anyhow::Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("HOME is not set; pass --root to choose a workspace"))?;
+    Ok(PathBuf::from(home).join(".kanban"))
 }

@@ -92,11 +92,14 @@ machines), survive a `--resume`, and are dropped with `work/` when the card is a
 cargo build --release
 
 kanban init                # create the workspace layout and a default board
-kanban start               # run the daemon and the TUI together (daemon logs to .kanban/daemon.log)
+kanban start               # run the daemon and the TUI together (daemon logs to ~/.kanban/daemon.log)
 kanban daemon              # run the controller (default 127.0.0.1:7777)
 kanban tui                 # attach the terminal UI to a running daemon
 kanban activity            # human-involvement log: interruptions, steers, profile changes
 ```
+
+The workspace lives at `~/.kanban` wherever you run from; every command takes
+`--root <dir>` to use another one.
 
 `kanban hook <event> --session <task-id>` is internal — the installed Claude Code hook script
 calls it to record a worker event and ring the daemon's doorbell.

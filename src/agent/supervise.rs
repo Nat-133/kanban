@@ -27,6 +27,21 @@ pub fn terminal_kind(code: Option<i32>) -> crate::model::WorkerEventKind {
     }
 }
 
+/// Point every temp dir the agent could use into its own `work/scratch`.
+///
+/// `TMPDIR` covers the tools it runs (cargo, mktemp, compilers); `CLAUDE_CODE_TMPDIR`
+/// moves Claude Code's own temp dir, session scratchpad included. Left to
+/// default, both land in `/tmp` — a tmpfs on many machines, so a build there is
+/// held in RAM and never freed, and it is invisible to the board. Here it is on
+/// the workspace's disk, survives a `--resume`, and goes when the card is archived.
+pub fn scratch_env(root: &Path, id: TaskId) -> anyhow::Result<[(&'static str, std::path::PathBuf); 2]> {
+    let scratch = store::session_dir(root, id).join("work/scratch");
+    std::fs::create_dir_all(&scratch)?;
+    // Absolute: the agent's cwd is work/, not wherever the supervisor started.
+    let scratch = std::fs::canonicalize(&scratch)?;
+    Ok([("TMPDIR", scratch.clone()), ("CLAUDE_CODE_TMPDIR", scratch)])
+}
+
 /// Run `command` as a child, reporting its state until it exits. Returns the
 /// code this process should exit with, so the supervisor stays transparent.
 ///
@@ -38,7 +53,7 @@ pub fn run(root: &Path, id: TaskId, command: &[String]) -> anyhow::Result<i32> {
         command.split_first().ok_or_else(|| anyhow::anyhow!("empty agent command"))?;
     // Beat before spawning: from here on, no heartbeat means no agent.
     store::write_heartbeat(root, id, time::OffsetDateTime::now_utc())?;
-    let mut child = std::process::Command::new(exe).args(args).spawn()?;
+    let mut child = std::process::Command::new(exe).args(args).envs(scratch_env(root, id)?).spawn()?;
     let pid = child.id() as i32;
 
     let dir = crate::agent::registry::registry_dir();
@@ -146,6 +161,14 @@ mod tests {
         )
         .unwrap();
         (d, root, TaskId::new(1))
+    }
+
+    #[test]
+    fn scratch_env_points_both_temp_dirs_into_the_sandbox() {
+        let (_d, root, id) = workspace();
+        let env = scratch_env(&root, id).unwrap();
+        let want = std::fs::canonicalize(root.join("sessions/task-0001/work/scratch")).unwrap();
+        assert_eq!(env, [("TMPDIR", want.clone()), ("CLAUDE_CODE_TMPDIR", want)]);
     }
 
     #[test]

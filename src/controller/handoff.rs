@@ -364,9 +364,8 @@ Update `notes.md` with useful findings.\n",
 
 /// What the sandbox is and which paths outlive it.
 ///
-/// Said explicitly because an agent told only to read files in `work/` reads the
-/// directory as a drop-box and puts its own output somewhere else — usually
-/// `/tmp`, where it is invisible to the board and gone by the next session.
+/// Where scratch goes is not said here: the supervisor points `TMPDIR` and
+/// Claude Code's temp dir into `work/scratch` (see `agent::supervise::scratch_env`).
 fn render_workspace(task: &Task, work: &Path) -> String {
     format!(
         "\n## Your workspace\n\n\
@@ -375,11 +374,7 @@ only writable path you have here; everything above it is the controller's.\n\n\
 - `{desc}` and `{notes}` are symlinks that write through to the task directory, \
 so they outlive this sandbox. Nothing else in `{work}` does. A tool that refuses \
 to overwrite one is refusing the link, not the write: edit it in place, or write \
-the link's target.\n\
-- Put scratch work — intermediate results, scripts, dumps — in `{work}/scratch`, \
-NOT in `/tmp` and not in the session scratchpad your harness offers you. Scratch \
-in `/tmp` is invisible on the board and gone when you are resumed; scratch here \
-is still there.\n",
+the link's target.\n",
         work = work.display(),
         desc = task.spec.description_ref,
         notes = task.spec.notes_ref,
@@ -818,14 +813,6 @@ mod tests {
         assert!(md.to_lowercase().contains("yours"), "must say the dir is the agent's own: {md}");
         assert!(md.contains("symlink"), "must explain the write-through links: {md}");
         assert!(md.contains("description.md") && md.contains("notes.md"));
-    }
-
-    #[test]
-    fn handoff_md_directs_scratch_into_the_sandbox_not_tmp() {
-        use crate::model::TaskId;
-        let md = render_handoff(&sample_task(TaskId::new(1), "x"), Path::new("/w/work"));
-        assert!(md.contains("/w/work/scratch"), "must name the scratch dir: {md}");
-        assert!(md.contains("/tmp"), "must explicitly override the /tmp default: {md}");
     }
 
     #[test]

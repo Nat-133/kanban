@@ -81,6 +81,11 @@ to the configured base directories (e.g. `~/vcs/*`) so they can reach your repos
 deliberate trust decision for a single-user local tool, and the one place per-task isolation
 is relaxed.
 
+Temp files stay in the sandbox too. The supervisor launches the agent with `TMPDIR` and
+`CLAUDE_CODE_TMPDIR` pointing at `work/scratch`, so builds, dumps and Claude's own
+scratchpad land on the workspace's disk rather than in `/tmp` (RAM-backed on many
+machines), survive a `--resume`, and are dropped with `work/` when the card is archived.
+
 ## Usage
 
 ```sh

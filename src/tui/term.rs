@@ -210,6 +210,9 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
             let mut buf = [0u8; 4];
             Some(c.encode_utf8(&mut buf).as_bytes().to_vec())
         }
+        // Shift+Enter → line feed, the byte Ctrl+J sends, which the agent
+        // treats as "insert newline" rather than "submit".
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => Some(vec![b'\n']),
         KeyCode::Enter => Some(vec![b'\r']),
         KeyCode::Backspace => Some(vec![0x7f]),
         KeyCode::Tab => Some(vec![b'\t']),
@@ -447,6 +450,21 @@ mod tests {
             encode_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             Some(vec![b'\r'])
         );
+    }
+
+    #[test]
+    fn encode_shift_enter_is_line_feed_like_ctrl_j() {
+        let shift_enter = encode_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(shift_enter, Some(vec![b'\n']));
+        assert_eq!(shift_enter, encode_key(ctrl('j')));
+    }
+
+    #[test]
+    fn shift_enter_is_forwarded_through_the_prefix_machine() {
+        let (armed, action) =
+            handle_prefixed_key(false, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert!(!armed);
+        assert!(matches!(action, TermAction::Forward(ref b) if b == b"\n"));
     }
 
     #[test]

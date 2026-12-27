@@ -9,7 +9,8 @@ use crate::tui::term::{
 };
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyEventKind,
+    KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -29,6 +30,16 @@ type Term = Terminal<CrosstermBackend<Stdout>>;
 /// loop otherwise blocks on real events, so an idle board costs nothing.
 const SPINNER_TICK: Duration = Duration::from_millis(60);
 
+/// Kitty keyboard protocol flags requested from the outer terminal. Without
+/// them a terminal like Ghostty sends Shift+Enter as a bare `\r`, identical to
+/// Enter; with `DISAMBIGUATE_ESCAPE_CODES` it sends `CSI 13;2u`, which
+/// crossterm decodes as Enter+SHIFT. Terminals that don't speak the protocol
+/// (tmux among them) ignore the request, so inside tmux Shift+Enter still
+/// arrives as a line feed (Ctrl+J), which the modals and popup also accept.
+fn keyboard_flags() -> PushKeyboardEnhancementFlags {
+    PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+}
+
 pub async fn run(base: String) -> anyhow::Result<()> {
     // Terminal setup.
     enable_raw_mode()?;
@@ -36,7 +47,9 @@ pub async fn run(base: String) -> anyhow::Result<()> {
     // Bracketed paste keeps a pasted block one event: without it the newlines
     // arrive as Enter keys, which submit a modal or the inner agent's prompt
     // line by line.
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    // The kitty flags are pushed after entering the alternate screen: the
+    // protocol keeps a separate flag stack per screen.
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste, keyboard_flags())?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -49,6 +62,7 @@ pub async fn run(base: String) -> anyhow::Result<()> {
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
+        PopKeyboardEnhancementFlags,
         DisableBracketedPaste,
         LeaveAlternateScreen
     )?;
@@ -402,10 +416,11 @@ async fn refresh(client: &Client, app: &mut App) {
 /// itself runs inside tmux; on detach we restore the alternate screen.
 fn fullscreen_attach(terminal: &mut Term, name: &str) {
     let _ = disable_raw_mode();
-    // The attached tmux client sets up paste mode for itself; hand the terminal
+    // The attached tmux client sets up paste mode and key reporting for itself; hand the terminal
     // back in the state it would have found had the TUI never run.
     let _ = execute!(
         terminal.backend_mut(),
+        PopKeyboardEnhancementFlags,
         DisableBracketedPaste,
         LeaveAlternateScreen
     );
@@ -419,7 +434,8 @@ fn fullscreen_attach(terminal: &mut Term, name: &str) {
     let _ = execute!(
         terminal.backend_mut(),
         EnterAlternateScreen,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        keyboard_flags()
     );
     // Force a query-free full repaint. `Terminal::clear()` first queries the
     // cursor position over stdin, which races with the live crossterm

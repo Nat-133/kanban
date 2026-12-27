@@ -601,8 +601,9 @@ impl App {
 
     /// The commit chord for the multi-line modals: a bare Enter. Shift+Enter
     /// (and Ctrl+J, as a fallback) insert a newline instead — see `feed`. The
-    /// run loop enables `modifyOtherKeys` so the terminal reports Shift+Enter
-    /// distinctly from plain Enter even through tmux.
+    /// run loop requests the kitty keyboard protocol so the terminal reports
+    /// Shift+Enter distinctly from plain Enter; under tmux, which ignores that
+    /// request, Shift+Enter arrives as a line feed, i.e. Ctrl+J.
     fn is_submit(key: &KeyEvent) -> bool {
         key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::SHIFT)
     }

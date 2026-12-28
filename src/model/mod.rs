@@ -461,7 +461,6 @@ impl PermissionContext {
         let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
         PermissionContext {
             allow: s(&[
-                "Bash",
                 "Edit",
                 "Write",
                 "Read",
@@ -604,7 +603,9 @@ spec:
         // never panics, never returns an empty allowlist.
         let cfg = Config::default();
         let c = cfg.context_for(None);
-        assert!(c.allow.iter().any(|p| p.starts_with("Bash")), "builtin default must be broad");
+        assert!(c.allow.iter().any(|p| p == "Edit"), "builtin default must be broad");
+        // ...but not arbitrary shell: a bare `Bash` allow would run any command unasked.
+        assert!(!c.allow.iter().any(|p| p == "Bash"));
         let c2 = cfg.context_for(Some("does-not-exist"));
         assert_eq!(c, c2, "unknown profile falls back to default");
     }

@@ -59,6 +59,50 @@ impl Launcher for TmuxLauncher {
     }
 }
 
+/// Claude Code's global config, where it records which folders are trusted.
+#[cfg(not(test))]
+fn claude_config_path() -> Option<PathBuf> {
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir).join(".claude.json")),
+        _ => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude.json")),
+    }
+}
+
+/// Mark `dir` as trusted in Claude's config (`projects[dir].hasTrustDialogAccepted`),
+/// which also covers every folder below it. Trust only lets Claude load a folder's
+/// own project config; what a session may touch is still its permissions.
+/// No-op when already trusted; never rewrites a file it can't parse.
+pub fn trust_dir(config: &Path, dir: &Path) -> anyhow::Result<()> {
+    use serde_json::{json, Value};
+    let mut root: Value = serde_json::from_str(&std::fs::read_to_string(config)?)?;
+    let projects = root.as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("{} is not a JSON object", config.display()))?
+        .entry("projects")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("projects in {} is not an object", config.display()))?;
+    let entry = projects.entry(dir.display().to_string()).or_insert_with(|| json!({}));
+    let entry = entry.as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("project entry in {} is not an object", config.display()))?;
+    if entry.get("hasTrustDialogAccepted") == Some(&Value::Bool(true)) {
+        return Ok(());
+    }
+    entry.insert("hasTrustDialogAccepted".to_string(), Value::Bool(true));
+
+    // Write beside the original and rename over it, keeping its permissions: the
+    // file holds account details and is normally private to the user.
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mode = std::fs::metadata(config)?.permissions().mode();
+    let tmp = config.with_file_name(".claude.json.kanban-tmp");
+    let _ = std::fs::remove_file(&tmp); // `mode` only applies to a new file
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+    f.write_all(serde_json::to_string_pretty(&root)?.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, config)?;
+    Ok(())
+}
+
 /// Prepare the per-task worker session workspace and build the `WorkerSession` value.
 ///
 /// Pure filesystem prep: creates the session directory and hook subdirectories,
@@ -92,6 +136,15 @@ pub fn prepare_session(
     // launch a worker that dies instantly on a missing settings file.
     let sdir = std::fs::canonicalize(&sdir)?;
     let work = sdir.join("work");
+    // Trust <root>/sessions once (it covers every task's work/), so a fresh worker starts
+    // straight into its first prompt instead of Claude's trust dialog. Tests call
+    // this too, and must not write to the real Claude config.
+    #[cfg(not(test))]
+    if Path::new(&worker.command).file_name().is_some_and(|n| n == "claude") {
+        if let Err(e) = claude_config_path().map_or(Ok(()), |c| trust_dir(&c, &sdir.parent().unwrap_or(&sdir))) {
+            tracing::warn!(error = %e, "could not pre-trust the sessions dir; Claude will ask");
+        }
+    }
 
     // symlink each allowlisted context file (relative to the task dir) into work/
     for entry in &task.spec.context.include {
@@ -685,7 +738,7 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         let allow = v["permissions"]["allow"].as_array().unwrap();
-        assert!(allow.iter().any(|x| x == "Bash"));
+        assert!(!allow.iter().any(|x| x == "Bash"), "no bare Bash allow");
         // Confluence lookup and editing reach the worker pre-approved, so routine
         // page reads/writes don't prompt.
         assert!(allow.iter().any(|x| x == "mcp__atlassian__getConfluencePage"));
@@ -926,5 +979,48 @@ mod tests {
                 description_ref: "description.md".into(), notes_ref: "notes.md".into(),
                 acceptance_criteria: vec![], repo: None, jira: Default::default(), context: Default::default(), profile: None },
             status: Default::default() }
+    }
+
+    #[test]
+    fn trust_dir_adds_one_record_and_keeps_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".claude.json");
+        std::fs::write(&config, r#"{"userID":"u","projects":{"/other":{"hasTrustDialogAccepted":false,"x":1}}}"#).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sessions = Path::new("/k/sessions");
+
+        trust_dir(&config, sessions).unwrap();
+
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.find("userID") < text.find("projects"), "key order kept: {text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["userID"], "u");
+        assert_eq!(v["projects"]["/other"], serde_json::json!({"hasTrustDialogAccepted": false, "x": 1}));
+        assert_eq!(v["projects"][sessions.to_str().unwrap()], serde_json::json!({"hasTrustDialogAccepted": true}));
+        // exactly one new record, holding only the flag
+        assert_eq!(v["projects"].as_object().unwrap().len(), 2);
+        assert_eq!(std::fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!dir.path().join(".claude.json.kanban-tmp").exists());
+    }
+
+    #[test]
+    fn trust_dir_leaves_an_already_trusted_dir_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".claude.json");
+        let raw = r#"{"projects":{"/w":{"hasTrustDialogAccepted":true}}}"#;
+        std::fs::write(&config, raw).unwrap();
+        trust_dir(&config, Path::new("/w")).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), raw);
+    }
+
+    #[test]
+    fn trust_dir_errors_without_clobbering_a_bad_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".claude.json");
+        assert!(trust_dir(&config, Path::new("/w")).is_err(), "missing file");
+        std::fs::write(&config, "not json").unwrap();
+        assert!(trust_dir(&config, Path::new("/w")).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "not json");
     }
 }

@@ -57,7 +57,6 @@ workers:
 contexts:
   default:
     allow:
-      - Bash
       - Edit
       - Write
       - Read

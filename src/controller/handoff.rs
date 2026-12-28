@@ -76,6 +76,10 @@ pub fn prepare_session(
     let id: TaskId = task.metadata.name.parse().map_err(|_| {
         anyhow::anyhow!("task metadata.name is not a valid task id: {}", task.metadata.name)
     })?;
+    // Resolve the binary that agents and hooks call back into before touching the
+    // filesystem: if it has been replaced under a long-running daemon, refuse the
+    // handoff outright rather than leave a half-built session behind.
+    let exe = crate::exe::self_exe()?.display().to_string();
     let sdir = root.join("sessions").join(id.to_string());
     // The session dir is the control plane (state.yaml, session.yaml, hooks/) and is
     // NOT writable by the agent. The agent gets a nested work/ sandbox: its cwd and
@@ -148,9 +152,6 @@ pub fn prepare_session(
     }
 
     // Per-session Claude Code hooks settings: each event calls back into `kanban hook`.
-    let exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "kanban".to_string());
     let root_abs = std::fs::canonicalize(root)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| root.display().to_string());

@@ -32,6 +32,13 @@ pub struct TermSession {
 impl TermSession {
     /// Attach to the tmux session `name` inside a PTY. `$TMUX` is removed so
     /// the attach works even when the kanban TUI itself runs inside tmux.
+    ///
+    /// `$TERM` is set to [`POPUP_TERM`] instead of being inherited. The
+    /// terminal reading this PTY is our `vt100` parser, not the outer
+    /// terminal, so tmux must not use capabilities `vt100` lacks. With an
+    /// inherited `xterm-ghostty`, tmux scrolls one of two side-by-side panes
+    /// using left/right margins (DECSLRM), which `vt100` ignores. The scroll
+    /// then hits full rows and drags the neighbouring pane along.
     pub fn attach(
         name: &str,
         rows: u16,
@@ -42,6 +49,7 @@ impl TermSession {
         let mut cmd = CommandBuilder::new(&argv[0]);
         cmd.args(&argv[1..]);
         cmd.env_remove("TMUX");
+        cmd.env("TERM", POPUP_TERM);
         Self::build(cmd, name, rows, cols, redraw)
     }
 
@@ -475,14 +483,20 @@ pub fn encode_paste(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// The argv for attaching to a tmux session by name.
+/// The `$TERM` the popup's tmux client sees: what the `vt100` parser can
+/// render. `xterm-256color` has no left/right margin capability, so tmux redraws
+/// lines instead of using DECSLRM.
+pub const POPUP_TERM: &str = "xterm-256color";
+
+/// The argv for attaching to a tmux session by name from the popup.
+///
+/// `-T RGB` tells this client the terminal takes 24-bit colour, which
+/// `vt100` renders but [`POPUP_TERM`]'s terminfo doesn't advertise. Without
+/// it tmux would reduce colours to the 256-colour palette.
 pub fn tmux_attach_argv(session: &str) -> Vec<String> {
-    vec![
-        "tmux".to_string(),
-        "attach".to_string(),
-        "-t".to_string(),
-        session.to_string(),
-    ]
+    ["tmux", "-T", "RGB", "attach", "-t", session]
+        .map(String::from)
+        .to_vec()
 }
 
 #[cfg(test)]
@@ -662,7 +676,7 @@ mod tests {
     fn tmux_attach_argv_targets_named_session() {
         assert_eq!(
             tmux_attach_argv("kanban-task-0001"),
-            vec!["tmux", "attach", "-t", "kanban-task-0001"]
+            vec!["tmux", "-T", "RGB", "attach", "-t", "kanban-task-0001"]
         );
     }
 

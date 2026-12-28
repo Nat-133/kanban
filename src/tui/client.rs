@@ -45,6 +45,7 @@ impl Client {
             Response::Error { message } => Err(anyhow::anyhow!(message)),
             Response::Ok { .. } => Err(anyhow::anyhow!("unexpected Ok response to GetBoard")),
             Response::Conflict { .. } => Err(anyhow::anyhow!("unexpected Conflict response to GetBoard")),
+            Response::Doc { .. } => Err(anyhow::anyhow!("unexpected Doc response to GetBoard")),
         }
     }
 }

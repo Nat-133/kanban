@@ -1155,6 +1155,7 @@ dependencies = [
  "clap",
  "crossterm",
  "futures-util",
+ "libc",
  "portable-pty",
  "ratatui",
  "ratatui-textarea",

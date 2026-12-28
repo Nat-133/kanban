@@ -270,7 +270,7 @@ async fn run_loop(terminal: &mut Term, base: String) -> anyhow::Result<()> {
                                         Ok(Response::Error { message }) => {
                                             app.status = Some(message);
                                         }
-                                        Ok(Response::Snapshot { .. }) => {
+                                        Ok(Response::Snapshot { .. } | Response::Doc { .. }) => {
                                             refresh(&client, &mut app).await;
                                         }
                                         Err(e) => app.status = Some(e.to_string()),

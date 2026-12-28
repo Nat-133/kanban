@@ -66,20 +66,55 @@ outlives the card.
 
 ```text
 .kanban/
-  config.yaml            # worker adapters, base directory grants
+  config.yaml            # worker adapters, base directory grants, permission profiles
   board.yaml             # columns and card order (controller-owned)
-  hooks/claude-notification
-  tasks/task-0001/       # task.yaml, description.md, notes.md
-  sessions/task-0001/    # session.yaml, events.yaml, handoff.md,
-                         # symlinked context, hooks/{intake,processed}
-  archive/               # soft-deleted tasks
+  daemon.addr            # where the running daemon listens; daemon.log is its log
+  activity/              # append-only human-involvement facts, one JSON file each
+  tasks/task-0001/       # task.yaml, description.md, notes.md — kept for good,
+                         # even when the task is archived
+  sessions/task-0001/    # control plane: session.yaml, state.yaml, heartbeat,
+                         # hooks/settings.json, transcript.jsonl, agent.sock, agent.log
+    work/                # the agent's sandbox and cwd: handoff.md, symlinked
+                         # context, scratch/, repo/ (its git worktree)
+  archive/sessions/      # an archived task's session record; its work/ is deleted
 ```
 
 Task content is independent of board position, and a session sees only the files symlinked
-into it by the task's `context.include` allowlist. Agents additionally get a standing grant
+into its `work/` by the task's `context.include` allowlist. Agents additionally get a standing grant
 to the configured base directories (e.g. `~/vcs/*`) so they can reach your repos — a
 deliberate trust decision for a single-user local tool, and the one place per-task isolation
 is relaxed.
+
+## Task documents
+
+An agent never writes `tasks/<id>/` itself. It reads and replaces its task's description
+and notes with `kanban description get|set` and `kanban notes get|set`, which ask the
+session's supervisor over `sessions/<id>/agent.sock`; the supervisor forwards the change to
+the daemon, which stays the only writer:
+
+```text
+claude ─Bash─▶ kanban description set ─unix socket─▶ kanban agent ─HTTP─▶ daemon
+```
+
+The supervisor names the task, so the agent never does, and it only answers processes
+running inside its own agent (checked through the kernel's peer credentials and the
+process tree). Writes are checked against what the agent last saw, so an edit you make on
+the board in the meantime comes back as a conflict, never clobbered. Every failure exits
+non-zero with a message saying what failed and what to do:
+
+| Exit | Meaning |
+|---|---|
+| 0 | done |
+| 1 | the daemon refused it (e.g. unknown task) |
+| 2 | conflict: the current content is printed; merge and `set` again |
+| 64 | usage (e.g. empty input without `--allow-empty`) |
+| 69 | no supervisor: not in a session, or the session ended |
+| 75 | daemon unreachable or timed out; temporary, retry |
+| 76 | protocol or version mismatch |
+| 77 | caller rejected: not part of this session's agent |
+
+The supervisor logs socket problems, rejected callers and each request to
+`sessions/<id>/agent.log`.
 
 Temp files stay in the sandbox too. The supervisor launches the agent with `TMPDIR` and
 `CLAUDE_CODE_TMPDIR` pointing at `work/scratch`, so builds, dumps and Claude's own

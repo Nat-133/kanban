@@ -60,6 +60,17 @@ pub enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Read or replace this task's description. Only works inside a task session:
+    /// it asks the session's supervisor, which forwards the change to the daemon.
+    Description {
+        #[command(subcommand)]
+        op: DocOp,
+    },
+    /// Read or replace this task's notes. Only works inside a task session.
+    Notes {
+        #[command(subcommand)]
+        op: DocOp,
+    },
     /// Internal: called by Claude Code hooks to record a worker event.
     Hook {
         /// The event name (e.g. notification, stop, session-start).
@@ -68,6 +79,33 @@ pub enum Command {
         #[arg(long)]
         session: String,
     },
+}
+
+/// What to do with a task document.
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocOp {
+    /// Print the current content (nothing if there is none yet).
+    Get,
+    /// Replace the whole document with stdin.
+    ///
+    /// Exit codes: 0 done; 2 conflict (it changed since you last read or wrote
+    /// it: the current content is printed, merge and set again); 64 usage;
+    /// 69 no supervisor; 75 daemon unreachable or timed out; 76 version
+    /// mismatch; 77 caller rejected.
+    Set {
+        /// Allow replacing the document with empty content.
+        #[arg(long)]
+        allow_empty: bool,
+    },
+}
+
+impl From<DocOp> for crate::agent::channel::CliOp {
+    fn from(op: DocOp) -> Self {
+        match op {
+            DocOp::Get => crate::agent::channel::CliOp::Get,
+            DocOp::Set { allow_empty } => crate::agent::channel::CliOp::Set { allow_empty },
+        }
+    }
 }
 
 /// Arguments (after the program) that run the daemon for `root` on `addr`.
@@ -125,6 +163,15 @@ mod tests {
         assert_eq!(cli.root.as_deref(), Some(Path::new("/w/.kanban")));
         assert!(matches!(cli.command,
             Some(Command::Hook { event, session }) if event == "session-end" && session == "task-0007"));
+    }
+
+    #[test]
+    fn doc_commands_parse() {
+        assert!(matches!(parse(["description", "get"]).command, Some(Command::Description { op: DocOp::Get })));
+        assert!(matches!(parse(["notes", "set"]).command,
+            Some(Command::Notes { op: DocOp::Set { allow_empty: false } })));
+        assert!(matches!(parse(["notes", "set", "--allow-empty"]).command,
+            Some(Command::Notes { op: DocOp::Set { allow_empty: true } })));
     }
 
     /// The exact invocations already written into live sessions and spawned by

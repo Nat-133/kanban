@@ -3,7 +3,7 @@
 use crate::controller::activity;
 use crate::controller::handoff;
 use crate::controller::store;
-use crate::model::proto::{Intent, Response};
+use crate::model::proto::{DocKind, Intent, Response};
 use crate::model::*;
 use std::path::Path;
 
@@ -57,6 +57,8 @@ pub fn apply(root: &Path, intent: Intent) -> anyhow::Result<Response> {
         }
         Intent::Rehandoff { task } => converge(root, task, None, &handoff::TmuxLauncher, true),
         Intent::SetProfile { task, profile } => set_profile(root, task, profile),
+        Intent::GetDoc { task, doc } => get_doc(root, task, doc),
+        Intent::EditNotes { task, base, notes } => edit_doc(root, task, DocKind::Notes, base, notes),
         Intent::Handoff { task, worker } => {
             converge(root, task, Some(&worker), &handoff::TmuxLauncher, false)
         }
@@ -137,19 +139,37 @@ fn edit_task(root: &Path, task_id: TaskId, text: String) -> anyhow::Result<Respo
 /// content rather than clobbering it. Content flows through the intent so the
 /// client never needs the workspace path.
 fn edit_description(root: &Path, task_id: TaskId, base: Option<String>, description: String) -> anyhow::Result<Response> {
+    edit_doc(root, task_id, DocKind::Description, base, description)
+}
+
+/// Where a task keeps document `doc`, relative to its task dir.
+fn doc_ref(task: &Task, doc: DocKind) -> &str {
+    match doc {
+        DocKind::Description => &task.spec.description_ref,
+        DocKind::Notes => &task.spec.notes_ref,
+    }
+}
+
+/// Replace any task document under the same conflict check as the description.
+fn edit_doc(root: &Path, task_id: TaskId, doc: DocKind, base: Option<String>, content: String) -> anyhow::Result<Response> {
     if !store::task_dir(root, task_id).exists() {
         return Ok(Response::Error { message: format!("task not found: {task_id}") });
     }
     let task = store::load_task(root, task_id)?;
-    let current = store::load_description(root, task_id, &task.spec.description_ref)?;
+    let current = store::load_doc(root, task_id, doc_ref(&task, doc))?;
     if current != base {
         return Ok(Response::Conflict { current });
     }
-    store::atomic_write(
-        &store::task_dir(root, task_id).join(&task.spec.description_ref),
-        &description,
-    )?;
+    store::atomic_write(&store::task_dir(root, task_id).join(doc_ref(&task, doc)), &content)?;
     Ok(Response::Ok { task: Some(task_id) })
+}
+
+fn get_doc(root: &Path, task_id: TaskId, doc: DocKind) -> anyhow::Result<Response> {
+    if !store::task_dir(root, task_id).exists() {
+        return Ok(Response::Error { message: format!("task not found: {task_id}") });
+    }
+    let task = store::load_task(root, task_id)?;
+    Ok(Response::Doc { content: store::load_doc(root, task_id, doc_ref(&task, doc))? })
 }
 
 fn move_card(root: &Path, task_id: TaskId, to_column: ColumnId, position: Option<usize>) -> anyhow::Result<Response> {

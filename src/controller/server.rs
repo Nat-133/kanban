@@ -150,7 +150,7 @@ async fn handle_wake(State(state): State<AppState>, Json(wake): Json<WakeRequest
 }
 
 async fn handle_intent(State(state): State<AppState>, Json(intent): Json<Intent>) -> Json<Response> {
-    let is_mutation = !matches!(intent, Intent::GetBoard);
+    let is_mutation = !matches!(intent, Intent::GetBoard | Intent::GetDoc { .. });
     let ws = state.ws.clone();
     // the store does blocking filesystem I/O; keep it off the async reactor
     let result = tokio::task::spawn_blocking(move || {

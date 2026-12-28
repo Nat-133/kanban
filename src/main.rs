@@ -3,7 +3,38 @@ use kanban::cli::{Cli, Command};
 use std::path::PathBuf;
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    // Usage errors exit 64 (EX_USAGE), not clap's default 2: for the document
+    // commands, 2 means "conflict", and an agent must be able to tell them apart.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let code = if e.use_stderr() { 64 } else { 0 };
+            let _ = e.print();
+            std::process::exit(code);
+        }
+    };
+    // The document commands need no workspace: the supervisor knows the task.
+    if let Some(Command::Description { op } | Command::Notes { op }) = &cli.command {
+        use kanban::model::proto::DocKind;
+        use std::io::IsTerminal as _;
+        let doc = match cli.command {
+            Some(Command::Description { .. }) => DocKind::Description,
+            _ => DocKind::Notes,
+        };
+        let sock = std::env::var(kanban::agent::channel::SOCK_ENV).ok();
+        let stdin = std::io::stdin();
+        let tty = stdin.is_terminal();
+        let code = kanban::agent::channel::run_cli(
+            doc,
+            (*op).into(),
+            sock.as_deref(),
+            &mut stdin.lock(),
+            tty,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        );
+        std::process::exit(code);
+    }
     // The daemon logs to daemon.log, so let its lifecycle (listening, restarting
     // into an upgrade, refusing a broken one) and warnings through by default.
     // Everything else stays at errors only: the TUI shares this stdout.
@@ -73,6 +104,7 @@ fn main() -> anyhow::Result<()> {
             let code = kanban::agent::supervise::run(&root, id, &command)?;
             std::process::exit(code);
         }
+        Command::Description { .. } | Command::Notes { .. } => unreachable!("handled before the workspace is resolved"),
         Command::Hook { event, session } => {
             use std::io::Read;
             let id: kanban::model::TaskId = session.parse()

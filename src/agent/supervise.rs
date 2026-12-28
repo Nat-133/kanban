@@ -42,6 +42,19 @@ pub fn scratch_env(root: &Path, id: TaskId) -> anyhow::Result<[(&'static str, st
     Ok([("TMPDIR", scratch.clone()), ("CLAUDE_CODE_TMPDIR", scratch)])
 }
 
+/// Where the agent finds its supervisor's socket, and which session it is in.
+/// The socket path is always set, even when it failed to open: the CLI then
+/// reports that the socket is missing and points at the supervisor log, rather
+/// than claiming the agent is not under a supervisor at all.
+pub fn channel_env(root: &Path, id: TaskId) -> [(&'static str, std::ffi::OsString); 2] {
+    let sock = crate::agent::channel::socket_path(root, id);
+    let sock = std::path::absolute(&sock).unwrap_or(sock);
+    [
+        (crate::agent::channel::SOCK_ENV, sock.into_os_string()),
+        (crate::agent::channel::SESSION_ENV, id.to_string().into()),
+    ]
+}
+
 /// Run `command` as a child, reporting its state until it exits. Returns the
 /// code this process should exit with, so the supervisor stays transparent.
 ///
@@ -53,8 +66,22 @@ pub fn run(root: &Path, id: TaskId, command: &[String]) -> anyhow::Result<i32> {
         command.split_first().ok_or_else(|| anyhow::anyhow!("empty agent command"))?;
     // Beat before spawning: from here on, no heartbeat means no agent.
     store::write_heartbeat(root, id, time::OffsetDateTime::now_utc())?;
-    let mut child = std::process::Command::new(exe).args(args).envs(scratch_env(root, id)?).spawn()?;
+    // The agent's channel to its task documents (`kanban description|notes`).
+    // Opened before the agent so it is there from the agent's first command; a
+    // failure is logged for the CLI to point at, and never stops the agent.
+    let channel = std::sync::Arc::new(crate::agent::channel::Channel::new(
+        root,
+        id,
+        crate::agent::channel::http_daemon(root.to_path_buf()),
+    ));
+    let listening = channel.listen();
+    let mut child = std::process::Command::new(exe)
+        .args(args)
+        .envs(scratch_env(root, id)?)
+        .envs(channel_env(root, id))
+        .spawn()?;
     let pid = child.id() as i32;
+    channel.set_agent_pid(pid);
 
     let dir = crate::agent::registry::registry_dir();
     if dir.is_none() {
@@ -99,6 +126,11 @@ pub fn run(root: &Path, id: TaskId, command: &[String]) -> anyhow::Result<i32> {
     // Drop the beat so a supervisor that exits cleanly isn't later reported dead
     // by a stale one.
     let _ = std::fs::remove_file(store::heartbeat_path(root, id));
+    // Nothing answers on the socket any more: remove it, so a later CLI call
+    // reports "no supervisor" rather than "connection refused".
+    if let Some(sock) = listening {
+        let _ = std::fs::remove_file(sock);
+    }
     crate::controller::server::poke_blocking(root, id);
 
     use std::os::unix::process::ExitStatusExt as _;
@@ -169,6 +201,16 @@ mod tests {
         let env = scratch_env(&root, id).unwrap();
         let want = std::fs::canonicalize(root.join("sessions/task-0001/work/scratch")).unwrap();
         assert_eq!(env, [("TMPDIR", want.clone()), ("CLAUDE_CODE_TMPDIR", want)]);
+    }
+
+    #[test]
+    fn channel_env_names_an_absolute_socket_and_the_session() {
+        let (_d, root, id) = workspace();
+        let [(k1, sock), (k2, session)] = channel_env(&root, id);
+        assert_eq!((k1, k2), ("KANBAN_AGENT_SOCK", "KANBAN_SESSION"));
+        let sock = std::path::PathBuf::from(sock);
+        assert!(sock.is_absolute() && sock.ends_with("sessions/task-0001/agent.sock"), "{sock:?}");
+        assert_eq!(session, "task-0001");
     }
 
     #[test]

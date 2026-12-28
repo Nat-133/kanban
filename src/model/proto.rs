@@ -35,6 +35,37 @@ pub enum Intent {
     /// a widened allowlist) reaches an agent that is mid-conversation.
     Rehandoff { task: TaskId },
     SetProfile { task: TaskId, profile: String },
+    /// Read one of a task's documents. Answered with `Response::Doc`. Read-only.
+    GetDoc { task: TaskId, doc: DocKind },
+    /// Replace a task's `notes.md`, with the same `base` conflict check as
+    /// `EditDescription`.
+    EditNotes { task: TaskId, base: Option<String>, notes: String },
+}
+
+/// The task documents an agent may read and replace through its supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DocKind {
+    Description,
+    Notes,
+}
+
+impl DocKind {
+    /// The word used for this document in commands and messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            DocKind::Description => "description",
+            DocKind::Notes => "notes",
+        }
+    }
+
+    /// The intent that replaces this document, guarded by `base`.
+    pub fn edit_intent(self, task: TaskId, base: Option<String>, content: String) -> Intent {
+        match self {
+            DocKind::Description => Intent::EditDescription { task, base, description: content },
+            DocKind::Notes => Intent::EditNotes { task, base, notes: content },
+        }
+    }
 }
 
 /// Replies the controller sends back.
@@ -63,6 +94,9 @@ pub enum Response {
     /// under the caller. `current` is the content now on disk (`None` if the
     /// file is absent), so the client can reconcile without a round-trip.
     Conflict { current: Option<String> },
+    /// A document's content, answering `GetDoc`. `None` when the file does not
+    /// exist yet.
+    Doc { content: Option<String> },
 }
 
 /// The daemon describing itself, so a client can report a mismatch or a
@@ -200,6 +234,26 @@ mod tests {
         let back: Intent = serde_json::from_str(&j).unwrap();
         assert_eq!(i, back);
         assert!(j.contains("\"type\":\"editDescription\""));
+    }
+
+    #[test]
+    fn doc_intents_round_trip() {
+        for i in [
+            Intent::GetDoc { task: TaskId::new(3), doc: DocKind::Notes },
+            Intent::EditNotes { task: TaskId::new(3), base: None, notes: "n".into() },
+        ] {
+            let back: Intent = serde_json::from_str(&serde_json::to_string(&i).unwrap()).unwrap();
+            assert_eq!(i, back);
+        }
+        let j = serde_json::to_string(&Intent::GetDoc { task: TaskId::new(3), doc: DocKind::Description }).unwrap();
+        assert!(j.contains("\"type\":\"getDoc\"") && j.contains("\"doc\":\"description\""), "{j}");
+    }
+
+    #[test]
+    fn edit_intent_picks_the_document() {
+        let id = TaskId::new(1);
+        assert!(matches!(DocKind::Description.edit_intent(id, None, "x".into()), Intent::EditDescription { .. }));
+        assert!(matches!(DocKind::Notes.edit_intent(id, None, "x".into()), Intent::EditNotes { .. }));
     }
 
     #[test]

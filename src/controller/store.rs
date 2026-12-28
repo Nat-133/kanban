@@ -267,7 +267,13 @@ pub fn load_task(root: &Path, id: TaskId) -> anyhow::Result<Task> {
 /// have had a description written), so the caller can distinguish "no file"
 /// from "empty file".
 pub fn load_description(root: &Path, id: TaskId, description_ref: &str) -> anyhow::Result<Option<String>> {
-    let p = task_dir(root, id).join(description_ref);
+    load_doc(root, id, description_ref)
+}
+
+/// Read a task document (`doc_ref` is relative to the task dir). `None` when the
+/// file does not exist yet, as distinct from an empty file.
+pub fn load_doc(root: &Path, id: TaskId, doc_ref: &str) -> anyhow::Result<Option<String>> {
+    let p = task_dir(root, id).join(doc_ref);
     if !p.exists() {
         return Ok(None);
     }

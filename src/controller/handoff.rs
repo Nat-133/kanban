@@ -106,8 +106,10 @@ pub fn trust_dir(config: &Path, dir: &Path) -> anyhow::Result<()> {
 /// Prepare the per-task worker session workspace and build the `WorkerSession` value.
 ///
 /// Pure filesystem prep: creates the session directory and hook subdirectories,
-/// symlinks each allowlisted context file into the session dir, writes `handoff.md`,
-/// and assembles the launch command. Does NOT launch anything and does NOT persist
+/// symlinks each allowlisted context file into `work/` (never the task's own
+/// description or notes, which the agent reaches through `kanban description|notes`),
+/// writes `handoff.md` with the current description in it, and assembles the launch
+/// command. Does NOT launch anything and does NOT persist
 /// `session.yaml`.
 pub fn prepare_session(
     root: &Path,
@@ -146,8 +148,25 @@ pub fn prepare_session(
         }
     }
 
+    // The task's own documents are never linked into work/: the agent reads and
+    // replaces them through `kanban description|notes`, and a link would only
+    // invite a write that Claude's tools refuse. Clear links an older build left.
+    let docs = [&task.spec.description_ref, &task.spec.notes_ref];
+    for doc in docs {
+        if let Some(name) = Path::new(doc).file_name() {
+            let link = work.join(name);
+            if std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+                let _ = std::fs::remove_file(&link);
+            }
+        }
+    }
+
     // symlink each allowlisted context file (relative to the task dir) into work/
     for entry in &task.spec.context.include {
+        if docs.iter().any(|d| Path::new(d.as_str()) == Path::new(entry)) {
+            // Included in the handoff, or read with `kanban notes get`, instead.
+            continue;
+        }
         let src = store::task_dir(root, id).join(entry);
         let src_abs = match std::fs::canonicalize(&src) {
             Ok(p) => p,
@@ -165,24 +184,13 @@ pub fn prepare_session(
         std::os::unix::fs::symlink(&src_abs, &link)?;
     }
 
-    // The long-form description is authored during this session (the scoping
-    // phase), not at task creation. Ensure the canonical file exists — created
-    // empty on first handoff — then symlink it into work/ regardless of
-    // context.include, so the agent can both read and WRITE it: a write through
-    // the link lands in the task dir, which outlives the torn-down sandbox.
-    let desc_canonical = store::task_dir(root, id).join(&task.spec.description_ref);
-    if !desc_canonical.exists() {
-        store::atomic_write(&desc_canonical, "")?;
-    }
-    let desc_canonical = std::fs::canonicalize(&desc_canonical)?;
-    if let Some(name) = Path::new(&task.spec.description_ref).file_name() {
-        let link = work.join(name);
-        let _ = std::fs::remove_file(&link); // idempotent
-        std::os::unix::fs::symlink(&desc_canonical, &link)?;
-    }
+    // The long-form description is authored during the session (the scoping
+    // phase). It is not created here: an absent file means "not scoped yet", and
+    // whatever already exists is carried in the handoff itself.
+    let description = store::load_doc(root, id, &task.spec.description_ref)?;
 
     // handoff.md (a read material for the agent, so it lives in work/)
-    std::fs::write(work.join("handoff.md"), render_handoff(task, &work))?;
+    std::fs::write(work.join("handoff.md"), render_handoff(task, &work, &exe, description.as_deref()))?;
 
     // command: worker.command + substituted args + one --add-dir per expanded base dir
     let task_id = id.to_string();
@@ -194,7 +202,7 @@ pub fn prepare_session(
     // Always allowlist the work/ sandbox by absolute path — and only that, never the
     // control-plane session dir. When a task has a repo the worker's cwd is the repo,
     // so a relative `--add-dir` would resolve there and the worker couldn't read its
-    // own handoff.md / write notes.md.
+    // own handoff.md.
     command.push("--add-dir".to_string());
     command.push(work.display().to_string());
     for entry in base_dirs {
@@ -224,9 +232,17 @@ pub fn prepare_session(
     // Permissions are ADDITIVE alongside hooks. mcp/egress are intentionally not
     // wired here.
     // TODO(later thread): wire context.mcp into MCP config
+    // The document commands are how the agent records its work, so they are
+    // allowed whatever the profile says about Bash in general.
+    let mut allow = context.allow.clone();
+    for cmd in [exe.as_str(), "kanban"] {
+        for doc in ["description", "notes"] {
+            allow.push(format!("Bash({cmd} {doc}:*)"));
+        }
+    }
     let settings = serde_json::json!({
         "permissions": {
-            "allow": context.allow,
+            "allow": allow,
             "ask": context.ask,
             "deny": context.deny,
         },
@@ -373,16 +389,28 @@ pub fn branch_name(task: &Task) -> String {
     }
 }
 
-fn render_handoff(task: &Task, work: &Path) -> String {
+fn render_handoff(task: &Task, work: &Path, exe: &str, description: Option<&str>) -> String {
     let mut s = String::new();
     s.push_str(&format!("# Task handoff: {}\n\n", task.metadata.name));
     s.push_str(&format!("## Title\n\n{}\n\n", task.spec.title));
     s.push_str(&format!("## Summary\n\n{}\n\n", task.spec.summary));
-    s.push_str(
-        "## Description\n\nThis task has not been scoped yet. The narrowed scope \
-lives in `description.md` in your working directory — currently empty (or a \
-rough draft). Authoring it is the first phase of this session.\n\n",
-    );
+    s.push_str("## Description\n\n");
+    match description.filter(|d| !d.trim().is_empty()) {
+        Some(d) => {
+            // Fenced so its headings don't merge into this document's; the fence
+            // is longer than any backtick run inside it.
+            let fence = "`".repeat(longest_backtick_run(d).max(2) + 1);
+            s.push_str(&format!(
+                "The current scope, as last written (`{exe} description get` prints it too):\n\n\
+{fence}markdown\n{}\n{fence}\n\n",
+                d.trim_end()
+            ));
+        }
+        None => s.push_str(
+            "This task has not been scoped yet: it has no description. Writing it is the \
+first phase of this session.\n\n",
+        ),
+    }
     s.push_str("## Acceptance criteria\n\n");
     for c in &task.spec.acceptance_criteria {
         s.push_str(&format!("- {c}\n"));
@@ -391,48 +419,79 @@ rough draft). Authoring it is the first phase of this session.\n\n",
     for c in &task.spec.context.include {
         s.push_str(&format!("- {c}\n"));
     }
-    s.push_str(
+    s.push_str(&format!(
         "\n## Instructions\n\n\
 Work in two phases:\n\n\
 1. **Scope.** Investigate the task and narrow it to a concrete, well-bounded \
-piece of work. Write the finalised scope into `description.md`.\n\
+piece of work. Write the finalised scope as the task description \
+(`{exe} description set`).\n\
 2. **Confirm.** When you believe the description is finalised, STOP and ask me \
 to confirm before you begin implementing. Do not start implementing until I \
 say to go.\n\
-3. **Implement.** Once I confirm, carry out the work described in \
-`description.md`.\n\n\
+3. **Implement.** Once I confirm, carry out the work the description sets out.\n\n\
 Work only on this task unless explicitly asked otherwise.\n\
 Do not inspect unrelated task directories.\n\
-Update `notes.md` with useful findings.\n",
-    );
-    s.push_str(&render_workspace(task, work));
+Record useful findings in the task notes (`{exe} notes set`).\n",
+    ));
+    s.push_str(&render_workspace(work));
+    s.push_str(&render_documents(exe));
     if let Some(repo) = &task.spec.repo {
-        s.push_str(&render_delivery(task, work, repo));
+        s.push_str(&render_delivery(task, work, repo, exe));
     }
     s
 }
 
-/// What the sandbox is and which paths outlive it.
+fn longest_backtick_run(text: &str) -> usize {
+    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+}
+
+/// What the sandbox is, and that nothing in it outlives the task.
 ///
 /// Where scratch goes is not said here: the supervisor points `TMPDIR` and
 /// Claude Code's temp dir into `work/scratch` (see `agent::supervise::scratch_env`).
-fn render_workspace(task: &Task, work: &Path) -> String {
+fn render_workspace(work: &Path) -> String {
     format!(
         "\n## Your workspace\n\n\
 `{work}` is yours. Create, move and delete inside it as you like — it is the \
-only writable path you have here; everything above it is the controller's.\n\n\
-- `{desc}` and `{notes}` are symlinks that write through to the task directory, \
-so they outlive this sandbox. Nothing else in `{work}` does. A tool that refuses \
-to overwrite one is refusing the link, not the write: edit it in place, or write \
-the link's target.\n",
+only writable path you have here; everything above it is the controller's. \
+It is deleted when the task is archived: what must last goes in the task \
+documents (below) or in commits.\n",
         work = work.display(),
-        desc = task.spec.description_ref,
-        notes = task.spec.notes_ref,
+    )
+}
+
+/// How the agent reads and replaces its task's description and notes.
+fn render_documents(exe: &str) -> String {
+    format!(
+        "\n## Task documents\n\n\
+The task's description and notes are kept by the controller, not in your \
+workspace: there are no `description.md` or `notes.md` files to edit. Read and \
+replace them with these commands, which know which task you are:\n\n\
+```sh\n\
+{exe} description get                  # print the current description\n\
+{exe} description set <<'EOF'          # replace it with stdin\n\
+...the whole new description...\n\
+EOF\n\
+{exe} notes get\n\
+{exe} notes set <<'EOF'\n\
+...the whole new notes...\n\
+EOF\n\
+```\n\n\
+`set` replaces the whole document, so send the full text. Quote the heredoc \
+delimiter (`'EOF'`) so nothing in the text is expanded. If it fails, the \
+message on stderr says what to do; by exit code:\n\n\
+- `2` conflict: the document changed since you last read or wrote it (the user \
+may have edited it). Its current content is on stdout; merge your changes into \
+it and `set` again.\n\
+- `64` usage error (e.g. empty input) · `75` daemon unreachable or timed out: \
+retry shortly, and after a timeout `get` first to check.\n\
+- `69` no supervisor · `76` version mismatch · `77` caller rejected: tell the \
+user.\n",
     )
 }
 
 /// The repo workflow: your own worktree, your own branch, ending in a draft PR.
-fn render_delivery(task: &Task, work: &Path, repo: &str) -> String {
+fn render_delivery(task: &Task, work: &Path, repo: &str, exe: &str) -> String {
     let branch = branch_name(task);
     let tree = work.join("repo");
     format!(
@@ -456,12 +515,11 @@ PR:\n\n\
 git push -u origin {branch}\n\
 gh pr create --draft\n\
 ```\n\n\
-Then record the PR url in `{notes}`. A draft PR is where this task ends — do not \
+Then record the PR url in the task notes (`{exe} notes set`). A draft PR is where this task ends — do not \
 mark it ready or merge it.\n",
         repo = repo,
         branch = branch,
         tree = tree.display(),
-        notes = task.spec.notes_ref,
     )
 }
 
@@ -542,9 +600,9 @@ mod tests {
         let id = TaskId::new(1);
         let task_dir = store::task_dir(&root, id);
         std::fs::create_dir_all(&task_dir).unwrap();
-        std::fs::write(task_dir.join("notes.md"), "hi").unwrap();
+        std::fs::write(task_dir.join("context.txt"), "hi").unwrap();
         let mut task = sample_task(id, "Do it");
-        task.spec.context.include = vec!["notes.md".into()];
+        task.spec.context.include = vec!["context.txt".into()];
         store::save_task(&root, &task).unwrap();
 
         let cfg = store::load_config(&root).unwrap();
@@ -557,8 +615,8 @@ mod tests {
         let work = sdir.join("work");
         assert!(work.is_dir(), "agent work/ sandbox should exist");
         assert!(work.join("handoff.md").exists());
-        let link = work.join("notes.md");
-        assert!(std::fs::symlink_metadata(&link).is_ok(), "notes.md should be symlinked into work/");
+        let link = work.join("context.txt");
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "context.txt should be symlinked into work/");
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "hi");
         let cmd = &session.spec.command;
         assert_eq!(cmd[worker_cmd_start(cmd)], "claude");
@@ -751,43 +809,116 @@ mod tests {
         assert!(v["hooks"]["Stop"].is_array());
     }
 
+    fn prepare(root: &Path, task: &Task) -> WorkerSession {
+        let cfg = crate::controller::store::load_config(root).unwrap();
+        let ctx = cfg.context_for(None);
+        prepare_session(root, task, "claude", cfg.workers.get("claude").unwrap(), &cfg.agents.base_dirs, &ctx).unwrap()
+    }
+
+    /// An empty file the agent must Read before Write, behind a symlink Write
+    /// refuses, is what cost every scoping agent several failed calls. The
+    /// documents now go through `kanban description|notes` instead.
     #[test]
-    fn prepare_session_creates_description_and_symlinks_it_into_work() {
+    fn prepare_session_neither_creates_nor_links_the_task_documents() {
         use crate::controller::store;
         use crate::model::TaskId;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(".kanban");
         store::init_workspace(&root).unwrap();
         let id = TaskId::new(1);
-        let task = sample_task(id, "x"); // context.include is empty
+        let mut task = sample_task(id, "x");
+        // even when a profile lists the notes as context
+        task.spec.context.include = vec!["notes.md".into()];
+        store::save_task(&root, &task).unwrap();
+        std::fs::write(store::task_dir(&root, id).join("notes.md"), "n").unwrap();
+        prepare(&root, &task);
+
+        assert!(!store::task_dir(&root, id).join("description.md").exists(), "no empty description is seeded");
+        let work = root.join("sessions/task-0001/work");
+        for f in ["description.md", "notes.md"] {
+            assert!(std::fs::symlink_metadata(work.join(f)).is_err(), "{f} must not be in work/");
+        }
+    }
+
+    #[test]
+    fn prepare_session_clears_document_links_left_by_an_older_build() {
+        use crate::controller::store;
+        use crate::model::TaskId;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".kanban");
+        store::init_workspace(&root).unwrap();
+        let id = TaskId::new(1);
+        let task = sample_task(id, "x");
+        store::save_task(&root, &task).unwrap();
+        let work = root.join("sessions/task-0001/work");
+        std::fs::create_dir_all(&work).unwrap();
+        let desc = store::task_dir(&root, id).join("description.md");
+        std::fs::write(&desc, "kept").unwrap();
+        std::os::unix::fs::symlink(&desc, work.join("description.md")).unwrap();
+        std::fs::write(work.join("notes.md"), "the agent's own file").unwrap();
+        prepare(&root, &task);
+
+        assert!(std::fs::symlink_metadata(work.join("description.md")).is_err(), "stale link removed");
+        assert_eq!(std::fs::read_to_string(&desc).unwrap(), "kept", "its target is untouched");
+        assert_eq!(std::fs::read_to_string(work.join("notes.md")).unwrap(), "the agent's own file",
+            "a real file is never removed");
+    }
+
+    #[test]
+    fn an_existing_description_is_carried_in_the_handoff() {
+        use crate::controller::store;
+        use crate::model::TaskId;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".kanban");
+        store::init_workspace(&root).unwrap();
+        let id = TaskId::new(1);
+        let task = sample_task(id, "x");
+        store::save_task(&root, &task).unwrap();
+        std::fs::write(store::task_dir(&root, id).join("description.md"), "# Scope\n\nuse ```fences```\n").unwrap();
+        prepare(&root, &task);
+        let md = std::fs::read_to_string(root.join("sessions/task-0001/work/handoff.md")).unwrap();
+        assert!(md.contains("# Scope\n\nuse ```fences```"), "{md}");
+        assert!(md.contains("````markdown"), "fenced longer than any run inside: {md}");
+        assert!(!md.contains("not been scoped yet"), "{md}");
+    }
+
+    #[test]
+    fn a_missing_or_blank_description_reads_as_not_scoped() {
+        use crate::model::TaskId;
+        for d in [None, Some("  \n")] {
+            let md = render_handoff(&sample_task(TaskId::new(1), "x"), Path::new("/w/work"), "kanban", d);
+            assert!(md.contains("has not been scoped yet"), "{md}");
+        }
+    }
+
+    #[test]
+    fn the_document_commands_are_allowed_whatever_the_profile() {
+        use crate::controller::store;
+        use crate::model::TaskId;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".kanban");
+        store::init_workspace(&root).unwrap();
+        let task = sample_task(TaskId::new(1), "x");
         store::save_task(&root, &task).unwrap();
         let cfg = store::load_config(&root).unwrap();
-        let ctx = cfg.context_for(None);
-        prepare_session(&root, &task, "claude",
-            cfg.workers.get("claude").unwrap(), &cfg.agents.base_dirs, &ctx).unwrap();
-
-        // The canonical description file is created (empty) in the task dir,
-        // ready for the scoping agent to author.
-        let canonical = store::task_dir(&root, id).join("description.md");
-        assert!(canonical.exists(), "description.md created in the task dir at handoff");
-
-        // It is symlinked into work/ regardless of context.include, so the agent
-        // can read AND write it: a write through the link lands in the canonical
-        // file (which outlives the sandbox).
-        let link = root.join("sessions/task-0001/work/description.md");
-        assert!(
-            std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
-            "description.md symlinked into work/",
-        );
-        std::fs::write(&link, "# scoped\n\nnarrowed").unwrap();
-        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), "# scoped\n\nnarrowed");
+        let mut ctx = cfg.context_for(None);
+        ctx.allow.retain(|a| a != "Bash");
+        prepare_session(&root, &task, "claude", cfg.workers.get("claude").unwrap(), &cfg.agents.base_dirs, &ctx).unwrap();
+        let v: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("sessions/task-0001/hooks/settings.json")).unwrap()).unwrap();
+        let allow: Vec<&str> = v["permissions"]["allow"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+        for want in ["Bash(kanban description:*)", "Bash(kanban notes:*)"] {
+            assert!(allow.contains(&want), "{want} missing: {allow:?}");
+        }
+        assert!(allow.iter().any(|a| a.ends_with(" description:*)") && a.starts_with("Bash(/")),
+            "the session's own binary by absolute path: {allow:?}");
     }
 
     #[test]
     fn handoff_md_instructs_scope_first_then_asks_before_implementing() {
         let task = sample_task(crate::model::TaskId::new(1), "x");
-        let md = render_handoff(&task, Path::new("/w/work")).to_lowercase();
-        assert!(md.contains("description.md"), "must point at the description file");
+        let md = render_handoff(&task, Path::new("/w/work"), "kanban", None).to_lowercase();
+        assert!(md.contains("kanban description set"), "must say how to write the description");
         assert!(md.contains("scope"), "must instruct the agent to narrow scope");
         assert!(
             md.contains("before") && md.contains("implement"),
@@ -826,7 +957,7 @@ mod tests {
         use crate::model::TaskId;
         let mut task = sample_task(TaskId::new(95), "Agentic Workflow");
         task.spec.repo = Some("~/vcs/kanban".into());
-        let md = render_handoff(&task, Path::new("/w/sessions/task-0095/work"));
+        let md = render_handoff(&task, Path::new("/w/sessions/task-0095/work"), "kanban", None);
         assert!(md.contains("task-0095-agentic-workflow"), "must name the branch: {md}");
         assert!(md.contains("/w/sessions/task-0095/work/repo"), "must name the worktree path: {md}");
         assert!(md.contains("git fetch origin"), "must fetch before branching: {md}");
@@ -840,9 +971,9 @@ mod tests {
         use crate::model::TaskId;
         let mut task = sample_task(TaskId::new(95), "x");
         task.spec.repo = Some("~/vcs/kanban".into());
-        let md = render_handoff(&task, Path::new("/w/work"));
+        let md = render_handoff(&task, Path::new("/w/work"), "kanban", None);
         assert!(md.contains("gh pr create --draft"), "must end at a draft PR: {md}");
-        assert!(md.contains("notes.md"), "must record the PR url: {md}");
+        assert!(md.contains("record the PR url in the task notes (`kanban notes set`)"), "must record the PR url: {md}");
     }
 
     /// Without a repo there is nothing to branch, and a worktree recipe would be
@@ -851,18 +982,24 @@ mod tests {
     fn handoff_md_omits_the_delivery_recipe_when_the_task_has_no_repo() {
         use crate::model::TaskId;
         let task = sample_task(TaskId::new(95), "x"); // repo: None
-        let md = render_handoff(&task, Path::new("/w/work"));
+        let md = render_handoff(&task, Path::new("/w/work"), "kanban", None);
         assert!(!md.contains("git worktree add"), "no repo -> no worktree recipe: {md}");
     }
 
     #[test]
     fn handoff_md_says_work_is_the_agents_own_and_names_the_durable_files() {
         use crate::model::TaskId;
-        let md = render_handoff(&sample_task(TaskId::new(1), "x"), Path::new("/w/work"));
+        let md = render_handoff(&sample_task(TaskId::new(1), "x"), Path::new("/w/work"), "kanban", None);
         assert!(md.contains("/w/work"), "must name the work dir: {md}");
         assert!(md.to_lowercase().contains("yours"), "must say the dir is the agent's own: {md}");
-        assert!(md.contains("symlink"), "must explain the write-through links: {md}");
-        assert!(md.contains("description.md") && md.contains("notes.md"));
+        assert!(md.contains("archived"), "must say the workspace does not last: {md}");
+        assert!(!md.contains("symlink"), "the documents are not links any more: {md}");
+        for cmd in ["kanban description get", "kanban description set <<'EOF'", "kanban notes set <<'EOF'"] {
+            assert!(md.contains(cmd), "must give `{cmd}`: {md}");
+        }
+        for code in ["`2` conflict", "`64`", "`69`", "`75`", "`76`", "`77`"] {
+            assert!(md.contains(code), "must explain exit {code}: {md}");
+        }
     }
 
     #[test]

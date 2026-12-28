@@ -201,27 +201,105 @@ pub enum TermAction {
 
 /// Translate a key event into the bytes to write to the PTY, or `None` for keys
 /// we don't forward.
+///
+/// Every key is written as one CSI sequence, `ESC [ <number> ; <m> <final>`,
+/// built from the event exactly as crossterm reports it, with no
+/// reinterpretation of shift or keyboard layout. Crossterm already normalises
+/// the outer terminal's input (kitty or legacy) into the same `KeyEvent`, so
+/// this works whatever the outer terminal speaks. The PTY's reader is a
+/// `tmux attach` client, which decodes these sequences and re-encodes each key
+/// for its pane: legacy bytes, or CSI-u for apps that asked for extended keys.
+///
+/// The forms follow what tmux parses from its client (probed against 3.8):
+/// - character keys use CSI-u, `ESC [ <codepoint> ; <m> u`, and the `; <m>`
+///   field is mandatory: tmux does not parse `ESC [ 97 u`;
+/// - functional keys use the xterm finals and must omit `; <m>` when
+///   unmodified: tmux garbles `ESC [ 3 ; 1 ~`.
+///
+/// tmux speaks only this plain subset, not the kitty protocol's extras
+/// (alternate keys, event types, private-use key codes).
 pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    match key.code {
-        // Ctrl-<letter> → the corresponding control byte (Ctrl-A = 0x01, …).
-        KeyCode::Char(c) if ctrl => Some(vec![(c as u8).to_ascii_lowercase() & 0x1f]),
-        KeyCode::Char(c) => {
-            let mut buf = [0u8; 4];
-            Some(c.encode_utf8(&mut buf).as_bytes().to_vec())
-        }
-        // Shift+Enter → line feed, the byte Ctrl+J sends, which the agent
-        // treats as "insert newline" rather than "submit".
-        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => Some(vec![b'\n']),
-        KeyCode::Enter => Some(vec![b'\r']),
-        KeyCode::Backspace => Some(vec![0x7f]),
-        KeyCode::Tab => Some(vec![b'\t']),
-        KeyCode::Esc => Some(vec![0x1b]),
-        KeyCode::Up => Some(b"\x1b[A".to_vec()),
-        KeyCode::Down => Some(b"\x1b[B".to_vec()),
-        KeyCode::Right => Some(b"\x1b[C".to_vec()),
-        KeyCode::Left => Some(b"\x1b[D".to_vec()),
-        _ => None,
+    let m = modifier_param(key.modifiers);
+    let seq = match key_form(key.code)? {
+        KeyForm::CsiU(cp) => format!("\x1b[{cp};{m}u"),
+        KeyForm::Letter(f) if m == 1 => format!("\x1b[{f}"),
+        KeyForm::Letter(f) => format!("\x1b[1;{m}{f}"),
+        KeyForm::Ss3(f) if m == 1 => format!("\x1bO{f}"),
+        KeyForm::Ss3(f) => format!("\x1b[1;{m}{f}"),
+        KeyForm::Tilde(n) if m == 1 => format!("\x1b[{n}~"),
+        KeyForm::Tilde(n) => format!("\x1b[{n};{m}~"),
+    };
+    Some(seq.into_bytes())
+}
+
+/// How a key is written on the wire; see [`encode_key`].
+enum KeyForm {
+    /// `ESC [ <codepoint> ; <m> u`.
+    CsiU(u32),
+    /// `ESC [ <final>`, or `ESC [ 1 ; <m> <final>` when modified.
+    Letter(char),
+    /// `ESC O <final>`, or `ESC [ 1 ; <m> <final>` when modified (F1–F4).
+    Ss3(char),
+    /// `ESC [ <number> ~`, or `ESC [ <number> ; <m> ~` when modified.
+    Tilde(u8),
+}
+
+/// The wire form of each key we forward, or `None` for keys tmux has no
+/// encoding for (keypad, media, modifier-only, …).
+fn key_form(code: KeyCode) -> Option<KeyForm> {
+    use KeyForm::*;
+    Some(match code {
+        KeyCode::Char(c) => CsiU(c as u32),
+        KeyCode::Enter => CsiU(13),
+        KeyCode::Tab => CsiU(9),
+        // Shift+Tab: crossterm reports SHIFT alongside it, which supplies the `2`.
+        KeyCode::BackTab => CsiU(9),
+        KeyCode::Esc => CsiU(27),
+        KeyCode::Backspace => CsiU(127),
+        KeyCode::Up => Letter('A'),
+        KeyCode::Down => Letter('B'),
+        KeyCode::Right => Letter('C'),
+        KeyCode::Left => Letter('D'),
+        KeyCode::Home => Letter('H'),
+        KeyCode::End => Letter('F'),
+        KeyCode::Insert => Tilde(2),
+        KeyCode::Delete => Tilde(3),
+        KeyCode::PageUp => Tilde(5),
+        KeyCode::PageDown => Tilde(6),
+        KeyCode::F(1) => Ss3('P'),
+        KeyCode::F(2) => Ss3('Q'),
+        KeyCode::F(3) => Ss3('R'),
+        KeyCode::F(4) => Ss3('S'),
+        KeyCode::F(5) => Tilde(15),
+        KeyCode::F(6) => Tilde(17),
+        KeyCode::F(7) => Tilde(18),
+        KeyCode::F(8) => Tilde(19),
+        KeyCode::F(9) => Tilde(20),
+        KeyCode::F(10) => Tilde(21),
+        KeyCode::F(11) => Tilde(23),
+        KeyCode::F(12) => Tilde(24),
+        _ => return None,
+    })
+}
+
+/// The xterm/kitty modifier parameter: 1 + shift(1) + alt(2) + ctrl(4) + super(8).
+fn modifier_param(mods: KeyModifiers) -> u8 {
+    [
+        (KeyModifiers::SHIFT, 1),
+        (KeyModifiers::ALT, 2),
+        (KeyModifiers::CONTROL, 4),
+        (KeyModifiers::SUPER, 8),
+    ]
+    .iter()
+    .filter(|(flag, _)| mods.contains(*flag))
+    .fold(1, |m, (_, bit)| m + bit)
+}
+
+/// Forward `key` to the PTY, or swallow it if it has no encoding.
+fn forward(key: KeyEvent) -> TermAction {
+    match encode_key(key) {
+        Some(bytes) => TermAction::Forward(bytes),
+        None => TermAction::None,
     }
 }
 
@@ -235,7 +313,7 @@ pub fn handle_prefixed_key(armed: bool, key: KeyEvent) -> (bool, TermAction) {
         // The prefix is armed: interpret the next key as a popup command.
         match key.code {
             // Doubling the prefix sends a literal Ctrl+G to the inner session.
-            KeyCode::Char('g') if ctrl => (false, TermAction::Forward(vec![0x07])),
+            KeyCode::Char('g') if ctrl => (false, forward(key)),
             KeyCode::Char('q') | KeyCode::Esc => (false, TermAction::Close),
             KeyCode::Char('T') => (false, TermAction::Fullscreen),
             KeyCode::Char('r') => (false, TermAction::Rehandoff),
@@ -249,10 +327,7 @@ pub fn handle_prefixed_key(armed: bool, key: KeyEvent) -> (bool, TermAction) {
         (true, TermAction::None)
     } else {
         // Ordinary key: forward to the PTY if we know how to encode it.
-        match encode_key(key) {
-            Some(bytes) => (false, TermAction::Forward(bytes)),
-            None => (false, TermAction::None),
-        }
+        (false, forward(key))
     }
 }
 
@@ -439,24 +514,84 @@ mod tests {
         );
     }
 
+    fn k(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    /// Every case as `(key, expected bytes)`. Expected values are the forms
+    /// tmux 3.8 was observed to parse from its client (see `encode_key`).
     #[test]
-    fn encode_plain_char_is_its_byte() {
-        assert_eq!(encode_key(key('a')), Some(vec![b'a']));
+    fn encode_key_table() {
+        use KeyCode::*;
+        let none = KeyModifiers::NONE;
+        let shift = KeyModifiers::SHIFT;
+        let alt = KeyModifiers::ALT;
+        let ctl = KeyModifiers::CONTROL;
+        let cases: &[(KeyEvent, &[u8])] = &[
+            // Character keys: CSI-u, modifier field always present.
+            (k(Char('a'), none), b"\x1b[97;1u"),
+            (k(Char('A'), shift), b"\x1b[65;2u"),
+            (k(Char('é'), none), b"\x1b[233;1u"),
+            (k(Enter, none), b"\x1b[13;1u"),
+            (k(Enter, shift), b"\x1b[13;2u"),
+            (k(Esc, none), b"\x1b[27;1u"),
+            (k(Tab, none), b"\x1b[9;1u"),
+            (k(BackTab, shift), b"\x1b[9;2u"),
+            (k(Backspace, none), b"\x1b[127;1u"),
+            (k(Backspace, alt), b"\x1b[127;3u"),
+            (k(Char('c'), ctl), b"\x1b[99;5u"),
+            // Ctrl+6 / Ctrl+^ as reported, with or without SHIFT: tmux
+            // turns each into 0x1e (Ctrl-^), not 0x16 (Ctrl-V) as before.
+            (k(Char('6'), ctl), b"\x1b[54;5u"),
+            (k(Char('^'), ctl), b"\x1b[94;5u"),
+            (k(Char('^'), ctl | shift), b"\x1b[94;6u"),
+            (k(Char(' '), ctl), b"\x1b[32;5u"),
+            (k(Char('x'), alt), b"\x1b[120;3u"),
+            (k(Char('x'), ctl | alt), b"\x1b[120;7u"),
+            // Functional keys: bare form when unmodified.
+            (k(Up, none), b"\x1b[A"),
+            (k(Left, ctl), b"\x1b[1;5D"),
+            (k(Right, alt), b"\x1b[1;3C"),
+            (k(Home, none), b"\x1b[H"),
+            (k(End, none), b"\x1b[F"),
+            (k(End, shift), b"\x1b[1;2F"),
+            (k(Insert, none), b"\x1b[2~"),
+            (k(Delete, none), b"\x1b[3~"),
+            (k(Delete, ctl), b"\x1b[3;5~"),
+            (k(PageUp, none), b"\x1b[5~"),
+            (k(PageDown, none), b"\x1b[6~"),
+            (k(F(1), none), b"\x1bOP"),
+            (k(F(1), shift), b"\x1b[1;2P"),
+            (k(F(4), none), b"\x1bOS"),
+            (k(F(5), none), b"\x1b[15~"),
+            (k(F(5), ctl), b"\x1b[15;5~"),
+            (k(F(12), none), b"\x1b[24~"),
+        ];
+        for (key, want) in cases {
+            assert_eq!(
+                encode_key(*key).as_deref(),
+                Some(*want),
+                "{key:?} should encode as {:?}",
+                String::from_utf8_lossy(want)
+            );
+        }
     }
 
     #[test]
-    fn encode_enter_is_carriage_return() {
-        assert_eq!(
-            encode_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            Some(vec![b'\r'])
-        );
+    fn keys_without_an_encoding_are_dropped() {
+        for code in [KeyCode::F(13), KeyCode::Null, KeyCode::CapsLock, KeyCode::Menu] {
+            assert_eq!(encode_key(k(code, KeyModifiers::NONE)), None, "{code:?}");
+        }
     }
 
     #[test]
-    fn encode_shift_enter_is_line_feed_like_ctrl_j() {
-        let shift_enter = encode_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
-        assert_eq!(shift_enter, Some(vec![b'\n']));
-        assert_eq!(shift_enter, encode_key(ctrl('j')));
+    fn modifier_param_sums_the_xterm_bits() {
+        assert_eq!(modifier_param(KeyModifiers::NONE), 1);
+        assert_eq!(modifier_param(KeyModifiers::SHIFT), 2);
+        assert_eq!(modifier_param(KeyModifiers::ALT), 3);
+        assert_eq!(modifier_param(KeyModifiers::CONTROL), 5);
+        assert_eq!(modifier_param(KeyModifiers::SUPER), 9);
+        assert_eq!(modifier_param(KeyModifiers::all()), 16);
     }
 
     #[test]
@@ -464,20 +599,7 @@ mod tests {
         let (armed, action) =
             handle_prefixed_key(false, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         assert!(!armed);
-        assert!(matches!(action, TermAction::Forward(ref b) if b == b"\n"));
-    }
-
-    #[test]
-    fn encode_ctrl_c_is_etx() {
-        assert_eq!(encode_key(ctrl('c')), Some(vec![0x03]));
-    }
-
-    #[test]
-    fn encode_up_arrow_is_escape_sequence() {
-        assert_eq!(
-            encode_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
-            Some(b"\x1b[A".to_vec())
-        );
+        assert_eq!(action, TermAction::Forward(b"\x1b[13;2u".to_vec()));
     }
 
     #[test]
@@ -493,7 +615,7 @@ mod tests {
 
     #[test]
     fn an_unprefixed_r_still_types_into_the_session() {
-        assert_eq!(handle_prefixed_key(false, key('r')), (false, TermAction::Forward(vec![b'r'])));
+        assert_eq!(handle_prefixed_key(false, key('r')), (false, TermAction::Forward(b"\x1b[114;1u".to_vec())));
     }
 
     #[test]
@@ -507,7 +629,7 @@ mod tests {
     fn unprefixed_key_is_forwarded() {
         let (armed, act) = handle_prefixed_key(false, key('x'));
         assert!(!armed);
-        assert_eq!(act, TermAction::Forward(vec![b'x']));
+        assert_eq!(act, TermAction::Forward(b"\x1b[120;1u".to_vec()));
     }
 
     #[test]
@@ -524,10 +646,10 @@ mod tests {
     }
 
     #[test]
-    fn prefix_then_ctrl_g_sends_literal_bel() {
+    fn prefix_then_ctrl_g_forwards_a_literal_ctrl_g() {
         let (armed, act) = handle_prefixed_key(true, ctrl('g'));
         assert!(!armed);
-        assert_eq!(act, TermAction::Forward(vec![0x07]));
+        assert_eq!(act, TermAction::Forward(b"\x1b[103;5u".to_vec()));
     }
 
     #[test]

@@ -48,11 +48,7 @@ fn spawn_daemon(root: &Path, addr: SocketAddr) -> anyhow::Result<()> {
     let log_path = log_path(root);
     let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
     let child = Command::new(crate::exe::self_exe()?)
-        .arg("--root")
-        .arg(root)
-        .arg("daemon")
-        .arg("--addr")
-        .arg(addr.to_string())
+        .args(crate::cli::daemon_args(root, addr))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)

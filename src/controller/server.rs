@@ -3,7 +3,7 @@
 use crate::controller::apply::apply;
 use crate::controller::workspace::Workspace;
 use crate::controller::{events, store};
-use crate::model::proto::{Intent, Response, WakeRequest};
+use crate::model::proto::{DaemonInfo, Intent, Response, WakeRequest};
 use crate::model::TaskId;
 use axum::response::sse::{Event, Sse};
 use axum::routing::get;
@@ -70,29 +70,36 @@ pub async fn poke(addr: &str, id: TaskId) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What the daemon says about itself in every snapshot; the upgrade watcher
+/// updates `problem`.
+type SharedInfo = std::sync::Arc<std::sync::Mutex<DaemonInfo>>;
+
 #[derive(Clone)]
 struct AppState {
     ws: Workspace,
     changes: broadcast::Sender<()>,
     stop: std::sync::Arc<tokio::sync::Notify>,
+    info: SharedInfo,
 }
 
 pub fn router(ws: Workspace, changes: broadcast::Sender<()>) -> Router {
-    router_with_stop(ws, changes, Default::default())
+    router_with(ws, changes, Default::default(), std::sync::Arc::new(DaemonInfo::current().into()))
 }
 
-/// The router, with `/v1/shutdown` wired to `stop` so whoever serves it can exit.
-fn router_with_stop(
+/// The router, with `/v1/shutdown` wired to `stop` so whoever serves it can exit,
+/// and snapshots stamped with `info`.
+fn router_with(
     ws: Workspace,
     changes: broadcast::Sender<()>,
     stop: std::sync::Arc<tokio::sync::Notify>,
+    info: SharedInfo,
 ) -> Router {
     Router::new()
         .route("/v1/intent", post(handle_intent))
         .route("/v1/wake", post(handle_wake))
         .route("/v1/events", get(sse_events))
         .route("/v1/shutdown", post(handle_shutdown))
-        .with_state(AppState { ws, changes, stop })
+        .with_state(AppState { ws, changes, stop, info })
 }
 
 /// Ask the daemon to exit. Used by `kanban stop`: `kanban start` leaves the daemon
@@ -152,11 +159,14 @@ async fn handle_intent(State(state): State<AppState>, Json(intent): Json<Intent>
         if is_mutation { ws.write(|r| apply(r, intent)) } else { ws.read(|r| apply(r, intent)) }
     })
     .await;
-    let resp = match result {
+    let mut resp = match result {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => Response::Error { message: e.to_string() },
         Err(join_err) => Response::Error { message: format!("internal task error: {join_err}") },
     };
+    if let Response::Snapshot { daemon, .. } = &mut resp {
+        *daemon = Some(Box::new(state.info.lock().unwrap_or_else(|e| e.into_inner()).clone()));
+    }
     // Only announce a change when a mutation actually succeeded — a rejected
     // write (Error, or a Conflict from the optimistic-concurrency check) changed
     // nothing, so waking subscribers to re-fetch would be a phantom refresh.
@@ -233,15 +243,94 @@ pub async fn serve(root: PathBuf, addr: std::net::SocketAddr) -> anyhow::Result<
     let bound = listener.local_addr()?;
     // Publish where we're listening so agents can poke us.
     write_daemon_addr(&root, bound)?;
-    tracing::info!(addr = %bound, "controller listening");
+    tracing::info!(addr = %bound, version = env!("CARGO_PKG_VERSION"), "controller listening");
+    // Re-exec with the port actually bound, so an ephemeral `:0` daemon comes
+    // back where its clients already are.
+    let restart_args = crate::cli::daemon_args(&root, bound);
+    let info: SharedInfo = std::sync::Arc::new(DaemonInfo::current().into());
+    let upgraded = watch_for_upgrade(restart_args.clone(), info.clone(), tx.clone());
     let stop = std::sync::Arc::new(tokio::sync::Notify::new());
     // Not graceful shutdown: that waits for open connections, and a TUI's event
     // stream never ends. Dropping the server closes them; nothing lives in memory.
-    tokio::select! {
-        r = axum::serve(listener, router_with_stop(ws, tx, stop.clone())) => r?,
-        () = stop.notified() => tracing::info!("shutdown requested; exiting"),
+    let upgrade = tokio::select! {
+        r = axum::serve(listener, router_with(ws.clone(), tx, stop.clone(), info)) => { r?; None }
+        () = stop.notified() => { tracing::info!("shutdown requested; exiting"); None }
+        Ok(exe) = upgraded => Some(exe),
+    };
+    // The server (and with it the listener) is dropped by now, so the new
+    // process can bind the same port.
+    match upgrade {
+        Some(exe) => reexec(ws, exe, restart_args).await,
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Watch for this daemon's binary being replaced. Resolves with the new binary
+/// once it is safe to restart into it; until then, keeps `info.problem` saying
+/// why it can't be, and tells clients whenever that changes.
+///
+/// Restarting rather than just warning: a daemon left on a replaced binary
+/// can't launch agents (see [`crate::exe::self_exe`]), and the user may not be
+/// on the daemon's machine to restart it by hand.
+fn watch_for_upgrade(
+    args: Vec<std::ffi::OsString>,
+    info: SharedInfo,
+    changes: broadcast::Sender<()>,
+) -> tokio::sync::oneshot::Receiver<PathBuf> {
+    use crate::exe::{preflight, Upgrade, UpgradeWatch};
+    let (ready, upgraded) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut watch = UpgradeWatch::default();
+        let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
+        loop {
+            tick.tick().await;
+            let probe_args = args.clone();
+            // The preflight spawns a process and waits on it; keep it off the reactor.
+            let Ok((w, verdict)) = tokio::task::spawn_blocking(move || {
+                let verdict = watch.poll(|exe| preflight(exe, &probe_args));
+                (watch, verdict)
+            })
+            .await
+            else {
+                return;
+            };
+            watch = w;
+            let problem = match &verdict {
+                Upgrade::Unusable(why) => Some(why.clone()),
+                _ => None,
+            };
+            let changed = {
+                let mut info = info.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut info.problem, problem.clone()) != problem
+            };
+            if changed {
+                match &problem {
+                    Some(why) => tracing::warn!(%why, "cannot restart into the new binary; still serving"),
+                    None => tracing::info!("binary problem cleared"),
+                }
+                let _ = changes.send(());
+            }
+            if let Upgrade::Ready(exe) = verdict {
+                let _ = ready.send(exe);
+                return;
+            }
+        }
+    });
+    upgraded
+}
+
+/// Replace this process with `exe`, the upgraded binary. Same pid and process
+/// group, inherited log fds; the new daemon's startup sweep re-checks every
+/// session, as after any restart. Done under the workspace write lock so it
+/// can't cut a reconcile write in half. Only returns if the exec failed.
+async fn reexec(ws: Workspace, exe: PathBuf, args: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    tracing::info!(exe = %exe.display(), "binary was upgraded; restarting into it");
+    let err = tokio::task::spawn_blocking(move || {
+        ws.write(|_| std::process::Command::new(&exe).args(&args).exec())
+    })
+    .await?;
+    Err(anyhow::anyhow!("restarting into the upgraded binary failed: {err}"))
 }
 
 #[cfg(test)]

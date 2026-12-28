@@ -1,66 +1,17 @@
-use clap::{Parser, Subcommand};
-use std::net::SocketAddr;
+use clap::Parser as _;
+use kanban::cli::{Cli, Command};
 use std::path::PathBuf;
 
-#[derive(Parser)]
-#[command(name = "kanban", version)]
-struct Cli {
-    /// Workspace root (the .kanban directory). Defaults to ~/.kanban.
-    #[arg(long, global = true)]
-    root: Option<PathBuf>,
-    /// With no command, does `start`.
-    #[command(subcommand)]
-    command: Option<Command>,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Create the workspace layout and a default board.
-    Init,
-    /// Run the controller daemon.
-    Daemon {
-        #[arg(long, default_value = "127.0.0.1:7777")]
-        addr: SocketAddr,
-    },
-    /// Run the terminal UI, starting the daemon in the background if it isn't
-    /// running. The daemon keeps running after the UI exits. The default command.
-    Start {
-        #[arg(long, default_value = "127.0.0.1:7777")]
-        addr: SocketAddr,
-    },
-    /// Stop the background daemon.
-    Stop,
-    /// Launch the terminal UI (connects to a running daemon).
-    Tui {
-        #[arg(long, default_value = "http://127.0.0.1:7777")]
-        daemon: String,
-    },
-    /// Show the human-involvement activity log and summary counts.
-    Activity,
-    /// Internal: supervise an agent process and report its state.
-    Agent {
-        /// The task id whose session this agent belongs to.
-        #[arg(long)]
-        session: String,
-        /// The agent command, after `--`.
-        #[arg(last = true, required = true)]
-        command: Vec<String>,
-    },
-    /// Internal: called by Claude Code hooks to record a worker event.
-    Hook {
-        /// The event name (e.g. notification, stop, session-start).
-        event: String,
-        /// The task id whose session this hook belongs to.
-        #[arg(long)]
-        session: String,
-    },
-}
-
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
     let cli = Cli::parse();
+    // The daemon logs to daemon.log, so let its lifecycle (listening, restarting
+    // into an upgrade, refusing a broken one) and warnings through by default.
+    // Everything else stays at errors only: the TUI shares this stdout.
+    let is_daemon = matches!(cli.command, Some(Command::Daemon { .. }));
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(if is_daemon { "info" } else { "error" })
+    });
+    tracing_subscriber::fmt().with_env_filter(filter).with_ansi(!is_daemon).init();
     let root = match cli.root {
         Some(root) => root,
         None => default_root()?,

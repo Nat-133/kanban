@@ -51,6 +51,10 @@ pub enum Response {
         sessions: Vec<SessionView>,
         #[serde(default)]
         descriptions: BTreeMap<TaskId, String>,
+        /// Who served this snapshot. Absent from daemons that predate it, which
+        /// is itself worth telling the user about.
+        #[serde(default)]
+        daemon: Option<Box<DaemonInfo>>,
     },
     /// A mutation succeeded; carries the affected task id when relevant.
     Ok { task: Option<TaskId> },
@@ -59,6 +63,27 @@ pub enum Response {
     /// under the caller. `current` is the content now on disk (`None` if the
     /// file is absent), so the client can reconcile without a round-trip.
     Conflict { current: Option<String> },
+}
+
+/// The daemon describing itself, so a client can report a mismatch or a
+/// daemon stuck on a replaced binary. Facts only: the client may be on another
+/// machine, so it reports these rather than acting on them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonInfo {
+    /// The daemon's `CARGO_PKG_VERSION`.
+    pub version: String,
+    /// Set when the daemon's binary was replaced and it could not restart into
+    /// the replacement; says what happened.
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+impl DaemonInfo {
+    /// This build, with no problem to report.
+    pub fn current() -> Self {
+        Self { version: env!("CARGO_PKG_VERSION").to_string(), problem: None }
+    }
 }
 
 /// Body of a `/v1/wake` request: the hook telling the controller that a session's
@@ -144,6 +169,24 @@ mod tests {
         let r = Response::Error { message: "nope".into() };
         let back: Response = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(r, back);
+    }
+
+    #[test]
+    fn a_snapshot_from_a_daemon_that_predates_daemon_info_still_parses() {
+        let old = r#"{"type":"snapshot","board":{"apiVersion":"kanban.local/v1alpha1","kind":"Board",
+            "metadata":{"name":"default"},"spec":{"columns":[],"cards":{}}},"tasks":[],"sessions":[]}"#;
+        match serde_json::from_str::<Response>(old).unwrap() {
+            Response::Snapshot { daemon, .. } => assert_eq!(daemon, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn daemon_info_round_trips_in_a_snapshot_reply() {
+        let info = DaemonInfo { version: "9.9.9".into(), problem: Some("binary replaced".into()) };
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json, serde_json::json!({"version": "9.9.9", "problem": "binary replaced"}));
+        assert_eq!(serde_json::from_value::<DaemonInfo>(json).unwrap(), info);
     }
 
     #[test]

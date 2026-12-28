@@ -101,6 +101,8 @@ async fn run_loop(terminal: &mut Term, base: String) -> anyhow::Result<()> {
     let mut app = App::new(snap);
 
     let mut sse = reqwest_eventsource::EventSource::get(format!("{base}/v1/events"));
+    // Whether the event stream has dropped since it last opened.
+    let mut daemon_lost = false;
     let mut input = crossterm::event::EventStream::new();
 
     // The reader thread of an active `TermSession` signals this channel whenever
@@ -362,9 +364,22 @@ async fn run_loop(terminal: &mut Term, base: String) -> anyhow::Result<()> {
                     Some(Ok(reqwest_eventsource::Event::Message(_))) => {
                         refresh(&client, &mut app).await;
                     }
-                    // Open / transient error / stream end — keep the loop alive.
-                    Some(Ok(reqwest_eventsource::Event::Open)) => {}
-                    Some(Err(_)) | None => {}
+                    // (Re)connected. Anything that changed while the stream was
+                    // down — e.g. across a daemon restarting into an upgrade —
+                    // sent no event, so re-fetch rather than wait for the next.
+                    Some(Ok(reqwest_eventsource::Event::Open)) => {
+                        if std::mem::take(&mut daemon_lost) {
+                            app.status = Some("reconnected to the daemon".into());
+                        }
+                        refresh(&client, &mut app).await;
+                    }
+                    // The stream retries on its own; say so once, not per retry.
+                    Some(Err(_)) => {
+                        if !std::mem::replace(&mut daemon_lost, true) {
+                            app.status = Some("lost connection to the daemon; reconnecting".into());
+                        }
+                    }
+                    None => {}
                 }
             }
         }

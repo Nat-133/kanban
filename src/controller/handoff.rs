@@ -160,7 +160,10 @@ pub fn prepare_session(
             "matcher": matcher,
             "hooks": [{
                 "type": "command",
-                "command": format!("{exe} hook {name} --root {root_abs} --session {id}"),
+                "command": std::iter::once(exe.clone())
+                    .chain(crate::cli::hook_args(name, &root_abs, id))
+                    .collect::<Vec<_>>()
+                    .join(" "),
             }]
         }])
     };
@@ -210,15 +213,8 @@ pub fn prepare_session(
     // state, which means something has to be the worker's parent and outlive its
     // status changes. Everything after `--` is the worker command untouched, so
     // `worker_cmd_start` is the only thing that needs to know about the wrapper.
-    let mut supervised = vec![
-        exe.clone(),
-        "agent".to_string(),
-        "--root".to_string(),
-        root_abs.clone(),
-        "--session".to_string(),
-        id.to_string(),
-        "--".to_string(),
-    ];
+    let mut supervised = vec![exe.clone()];
+    supervised.extend(crate::cli::agent_args(&root_abs, id));
     supervised.extend(command);
     let command = supervised;
 

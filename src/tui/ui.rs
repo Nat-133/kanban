@@ -30,12 +30,19 @@ fn spinner_frame(tick: u64) -> char {
 /// hint, and (when active) a centered overlay. When the terminal popup is open,
 /// `term_screen` carries the live PTY screen to render.
 pub fn render(f: &mut Frame, app: &App, term_screen: Option<&tui_term::vt100::Screen>) {
+    let warning_rows = if app.warning().is_some() { 1 } else { 0 };
     let outer = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .constraints([Constraint::Min(0), Constraint::Length(warning_rows), Constraint::Length(1)])
         .split(f.area());
     let board_area = outer[0];
-    let footer_area = outer[1];
+    let footer_area = outer[2];
+    if let Some(warning) = app.warning() {
+        f.render_widget(
+            Paragraph::new(format!("⚠ {warning}")).style(Style::default().fg(Color::Yellow)),
+            outer[1],
+        );
+    }
 
     let columns = app.columns();
     let n = columns.len();
@@ -103,6 +110,10 @@ pub fn render(f: &mut Frame, app: &App, term_screen: Option<&tui_term::vt100::Sc
 
     let footer = if matches!(app.mode(), Mode::Search) || !app.filter().is_empty() {
         Paragraph::new(format!("/{}", app.filter())).style(Style::default().fg(Color::Yellow))
+    } else if let (Mode::Normal, Some(status)) = (app.mode(), &app.status) {
+        // Replies to the last action (a refused handoff, a lost daemon) would
+        // otherwise only ever be drawn inside an editor overlay.
+        Paragraph::new(status.as_str())
     } else {
         Paragraph::new(
             "h/l/j/k move · H/L move card · J/K reorder · a add · e edit · / search · c hand off · t open agent · d archive · ? help · q quit",
@@ -309,7 +320,7 @@ mod tests {
         let root = dir.path().join(".kanban");
         store::init_workspace(&root).unwrap();
         apply(&root, Intent::CreateTask { text: "Buy milk".into(), column: "todo".parse().unwrap() }).unwrap();
-        crate::tui::client::Snapshot { board: store::load_board(&root).unwrap(), tasks: store::load_all_tasks(&root).unwrap(), sessions: vec![], descriptions: Default::default() }
+        crate::tui::client::Snapshot { board: store::load_board(&root).unwrap(), tasks: store::load_all_tasks(&root).unwrap(), sessions: vec![], descriptions: Default::default(), daemon: None }
     }
 
     fn snap_detail() -> crate::tui::client::Snapshot {
@@ -327,7 +338,7 @@ mod tests {
         // a task that already has one so the detail overlay has prose to render.
         let mut descriptions = std::collections::BTreeMap::new();
         descriptions.insert(TaskId::new(1), "# Buy milk\n".to_string());
-        crate::tui::client::Snapshot { board: store::load_board(&root).unwrap(), tasks: store::load_all_tasks(&root).unwrap(), sessions: vec![], descriptions }
+        crate::tui::client::Snapshot { board: store::load_board(&root).unwrap(), tasks: store::load_all_tasks(&root).unwrap(), sessions: vec![], descriptions, daemon: None }
     }
 
     #[test]
@@ -340,6 +351,41 @@ mod tests {
         let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Buy milk"));
         assert!(text.contains("from the shop"));
+    }
+
+    fn screen(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        terminal.draw(|f| render(f, app, None)).unwrap();
+        terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_report_its_version_gets_a_warning_line() {
+        // `snap()` carries no daemon info, as from a daemon predating it.
+        let text = screen(&App::new(snap()));
+        assert!(text.contains("⚠ daemon does not report its version"), "{text}");
+        assert!(text.contains("q quit"), "the key hints stay");
+    }
+
+    #[test]
+    fn a_status_message_shows_on_the_board_until_the_next_key() {
+        let mut s = snap();
+        s.daemon = Some(crate::model::proto::DaemonInfo::current());
+        let mut app = App::new(s);
+        app.status = Some("kanban binary at /usr/bin/kanban was replaced".into());
+        let text = screen(&app);
+        assert!(text.contains("was replaced"), "{text}");
+        assert!(!text.contains("q quit"), "the message takes the hint line");
+        app.on_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char('j'), crossterm::event::KeyModifiers::NONE));
+        assert!(screen(&app).contains("q quit"), "hints come back after a key");
+    }
+
+    #[test]
+    fn no_warning_line_when_the_daemon_matches() {
+        let mut s = snap();
+        s.daemon = Some(crate::model::proto::DaemonInfo::current());
+        let text = screen(&App::new(s));
+        assert!(!text.contains('⚠'), "{text}");
     }
 
     #[test]

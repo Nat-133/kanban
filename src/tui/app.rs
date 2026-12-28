@@ -7,6 +7,34 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Style;
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 
+/// What is off about this TUI's binary or the daemon it talks to, or None.
+///
+/// Reports, never prescribes: the daemon may be on another machine, so the TUI
+/// can't know what restarting it would take, and a daemon that can restart
+/// itself already does (see `controller::server::watch_for_upgrade`).
+pub fn version_warning(
+    own: &str,
+    own_replaced: bool,
+    daemon: Option<&crate::model::proto::DaemonInfo>,
+) -> Option<String> {
+    let mut facts = Vec::new();
+    match daemon {
+        None => facts.push(format!("daemon does not report its version (older than this TUI, v{own})")),
+        Some(d) => {
+            if let Some(problem) = &d.problem {
+                facts.push(format!("daemon v{}: {problem}", d.version));
+            }
+            if d.version != own {
+                facts.push(format!("daemon is v{}, this TUI is v{own}", d.version));
+            }
+        }
+    }
+    if own_replaced {
+        facts.push(format!("this TUI's binary was replaced; it is still running v{own}"));
+    }
+    (!facts.is_empty()).then(|| facts.join(" · "))
+}
+
 /// Build a modal text editor seeded with `lines`. Clears `ratatui-textarea`'s
 /// default cursor-line style (which otherwise underlines the whole cursor line)
 /// and soft-wraps long lines at word boundaries so text stays inside the box
@@ -78,6 +106,9 @@ pub struct App {
     /// concurrent write. `None` when the task had no description file.
     desc_base: Option<String>,
     pub status: Option<String>,
+    /// Standing warning about versions or binaries, re-derived on every
+    /// snapshot. Unlike `status` it isn't overwritten by the next action.
+    warning: Option<String>,
     /// Render-tick counter driving the `Working` spinner animation.
     tick: u64,
 }
@@ -95,8 +126,10 @@ impl App {
             editor: None,
             desc_base: None,
             status: None,
+            warning: None,
             tick: 0,
         };
+        app.refresh_warning();
         app.sync();
         app
     }
@@ -127,7 +160,19 @@ impl App {
 
     pub fn set_snapshot(&mut self, s: Snapshot) {
         self.snapshot = s;
+        self.refresh_warning();
         self.sync();
+    }
+
+    /// The standing warning line, if anything about versions is off.
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+
+    fn refresh_warning(&mut self) {
+        let own_replaced = crate::exe::self_exe().is_err();
+        self.warning =
+            version_warning(env!("CARGO_PKG_VERSION"), own_replaced, self.snapshot.daemon.as_ref());
     }
 
     pub fn mode(&self) -> &Mode {
@@ -471,6 +516,9 @@ impl App {
     }
 
     fn on_normal(&mut self, key: KeyEvent) -> Action {
+        // A status message shows in the footer until the next key on the board;
+        // anything this key does may set a fresh one.
+        self.status = None;
         match key.code {
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Char('h') => {
@@ -720,6 +768,52 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use crate::tui::client::Snapshot;
 
+    mod version_warning {
+        use super::super::version_warning;
+        use crate::model::proto::DaemonInfo;
+
+        fn daemon(version: &str, problem: Option<&str>) -> DaemonInfo {
+            DaemonInfo { version: version.into(), problem: problem.map(Into::into) }
+        }
+
+        #[test]
+        fn nothing_to_say_when_versions_match_and_nothing_was_replaced() {
+            assert_eq!(version_warning("0.2.0", false, Some(&daemon("0.2.0", None))), None);
+        }
+
+        #[test]
+        fn a_daemon_that_does_not_report_itself_is_called_out() {
+            let w = version_warning("0.2.0", false, None).unwrap();
+            assert!(w.contains("does not report its version"), "{w}");
+        }
+
+        #[test]
+        fn a_version_mismatch_names_both_sides() {
+            let w = version_warning("0.2.0", false, Some(&daemon("0.1.1", None))).unwrap();
+            assert!(w.contains("v0.1.1") && w.contains("v0.2.0"), "{w}");
+        }
+
+        #[test]
+        fn the_daemons_problem_and_a_replaced_tui_are_both_reported() {
+            let w = version_warning("0.2.0", true, Some(&daemon("0.2.0", Some("binary was removed")))).unwrap();
+            assert!(w.contains("binary was removed"), "{w}");
+            assert!(w.contains("this TUI's binary was replaced"), "{w}");
+        }
+
+        #[test]
+        fn warnings_report_and_never_prescribe() {
+            let all = [
+                version_warning("0.2.0", true, None),
+                version_warning("0.2.0", true, Some(&daemon("0.1.0", Some("binary was removed")))),
+            ];
+            for w in all.into_iter().flatten() {
+                for fix in ["kanban stop", "kanban start", "restart it", "reinstall"] {
+                    assert!(!w.contains(fix), "prescribes {fix:?}: {w}");
+                }
+            }
+        }
+    }
+
     fn key(c: char) -> KeyEvent { KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE) }
 
     // snapshot: inbox has task-0001, task-0002; other columns empty
@@ -730,7 +824,7 @@ mod tests {
         store::init_workspace(&root).unwrap();
         apply(&root, Intent::CreateTask { text: "First".into(), column: "todo".parse().unwrap() }).unwrap();
         apply(&root, Intent::CreateTask { text: "Second".into(), column: "todo".parse().unwrap() }).unwrap();
-        Snapshot { board: store::load_board(&root).unwrap(), tasks: store::load_all_tasks(&root).unwrap(), sessions: vec![], descriptions: Default::default() }
+        Snapshot { board: store::load_board(&root).unwrap(), tasks: store::load_all_tasks(&root).unwrap(), sessions: vec![], descriptions: Default::default(), daemon: None }
     }
 
     #[test]
@@ -789,6 +883,7 @@ mod tests {
                 })
                 .collect(),
             descriptions: Default::default(),
+            daemon: None,
         }
     }
 
@@ -916,6 +1011,7 @@ mod tests {
                 tasks: store::load_all_tasks(&self.root).unwrap(),
                 sessions: vec![],
                 descriptions: Default::default(),
+                daemon: None,
             }
         }
 
@@ -1233,7 +1329,7 @@ mod tests {
         let root = dir.path().join(".kanban");
         store::init_workspace(&root).unwrap();
         apply(&root, Intent::CreateTask { text: "Title\n\nSome summary".into(), column: "todo".parse().unwrap() }).unwrap();
-        let s = Snapshot { board: store::load_board(&root).unwrap(), tasks: store::load_all_tasks(&root).unwrap(), sessions: vec![], descriptions: Default::default() };
+        let s = Snapshot { board: store::load_board(&root).unwrap(), tasks: store::load_all_tasks(&root).unwrap(), sessions: vec![], descriptions: Default::default(), daemon: None };
         let mut app = App::new(s);
         app.on_key(key('e'));
         assert_eq!(app.editor_text().as_deref(), Some("Title\n\nSome summary"));
@@ -1353,7 +1449,7 @@ mod tests {
         store::init_workspace(&root).unwrap();
         apply(&root, Intent::CreateTask { text: "First".into(), column: "todo".parse().unwrap() }).unwrap();
         apply(&root, Intent::CreateTask { text: "Second".into(), column: "doing".parse().unwrap() }).unwrap();
-        let s = Snapshot { board: store::load_board(&root).unwrap(), tasks: store::load_all_tasks(&root).unwrap(), sessions: vec![], descriptions: Default::default() };
+        let s = Snapshot { board: store::load_board(&root).unwrap(), tasks: store::load_all_tasks(&root).unwrap(), sessions: vec![], descriptions: Default::default(), daemon: None };
         let mut app = App::new(s);
         app.select_task(TaskId::new(2));
         assert_eq!(app.selected_col(), 1);

@@ -13,6 +13,9 @@ pub struct Snapshot {
     /// Each task's long-form description, keyed by id. A task with no
     /// `description.md` has no entry here.
     pub descriptions: BTreeMap<TaskId, String>,
+    /// What the daemon said about itself; `None` from a daemon that predates
+    /// reporting it.
+    pub daemon: Option<crate::model::proto::DaemonInfo>,
 }
 
 pub struct Client {
@@ -36,7 +39,9 @@ impl Client {
 
     pub async fn snapshot(&self) -> anyhow::Result<Snapshot> {
         match self.send(Intent::GetBoard).await? {
-            Response::Snapshot { board, tasks, sessions, descriptions } => Ok(Snapshot { board, tasks, sessions, descriptions }),
+            Response::Snapshot { board, tasks, sessions, descriptions, daemon } => {
+                Ok(Snapshot { board, tasks, sessions, descriptions, daemon: daemon.map(|d| *d) })
+            }
             Response::Error { message } => Err(anyhow::anyhow!(message)),
             Response::Ok { .. } => Err(anyhow::anyhow!("unexpected Ok response to GetBoard")),
             Response::Conflict { .. } => Err(anyhow::anyhow!("unexpected Conflict response to GetBoard")),

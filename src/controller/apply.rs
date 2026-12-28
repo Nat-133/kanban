@@ -44,7 +44,7 @@ pub fn apply(root: &Path, intent: Intent) -> anyhow::Result<Response> {
                     needs_human_input: phase.needs_human_input(),
                 });
             }
-            Ok(Response::Snapshot { board, tasks, sessions, descriptions })
+            Ok(Response::Snapshot { board, tasks, sessions, descriptions, daemon: None })
         }
         Intent::CreateTask { text, column } => create_task(root, text, column),
         Intent::EditTask { task, text } => edit_task(root, task, text),

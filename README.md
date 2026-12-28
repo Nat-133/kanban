@@ -102,7 +102,14 @@ kanban activity            # human-involvement log: interruptions, steers, profi
 
 `kanban start` leaves the daemon running when the TUI exits, so agents keep reporting
 while the board is closed and the next start attaches immediately. It logs to
-`~/.kanban/daemon.log`. Run `kanban stop` to end it, for example after rebuilding.
+`~/.kanban/daemon.log`. Run `kanban stop` to end it.
+
+When the binary it was started from is replaced (a package upgrade, a reinstall), the
+daemon restarts into the new one on its own: once the new file has stopped changing and
+accepts the daemon's arguments, it re-execs in place, keeping its pid and port, and
+connected TUIs reconnect. A replacement that fails that check is left alone; the daemon
+keeps serving on the old binary, refuses to launch agents, and reports why in every TUI.
+The TUI also notes when the daemon's version differs from its own.
 
 The workspace lives at `~/.kanban` wherever you run from; every command takes
 `--root <dir>` to use another one.

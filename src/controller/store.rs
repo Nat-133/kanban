@@ -48,9 +48,6 @@ fn default_config_yaml() -> &'static str {
 workers:
   claude:
     command: claude
-    args:
-      - --add-dir
-      - .kanban/sessions/{task_id}/work
     terminal:
       type: tmux
       sessionName: kanban-{task_id}

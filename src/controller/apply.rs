@@ -832,7 +832,7 @@ mod tests {
     fn relaunch_brings_the_agent_back_with_its_own_session_id() {
         let d = setup(); let r = root(&d);
         let id = interrupted_task(&r);
-        assert_eq!(crate::controller::events::session_phase(&r, id).unwrap(), Phase::Interrupted);
+        assert_eq!(crate::controller::events::session_phase(&r, id).unwrap(), AgentPhase::Interrupted);
         let launcher = DeadLauncher::default();
 
         let resp = converge(&r, id, None, &launcher, false).unwrap();
@@ -845,7 +845,7 @@ mod tests {
         assert_eq!(cmd[at + 1], "abc-123");
         // The agent is back, sitting at its prompt with nothing asked of it yet —
         // idle, not working, so the card shows the warning rather than a spinner.
-        assert_eq!(crate::controller::events::session_phase(&r, id).unwrap(), Phase::Idle);
+        assert_eq!(crate::controller::events::session_phase(&r, id).unwrap(), AgentPhase::Idle);
         let board = store::load_board(&r).unwrap();
         assert!(board.cards().get(&col("doing")).unwrap().contains(&id));
     }
@@ -911,7 +911,7 @@ mod tests {
         let cmds = launcher.launched.lock().unwrap();
         assert!(has_handoff_prompt(&cmds[0]), "nothing to resume, so it must start from the handoff");
         // It was handed the prompt, so it really is working.
-        assert_eq!(crate::controller::events::session_phase(&r, id).unwrap(), Phase::Working);
+        assert_eq!(crate::controller::events::session_phase(&r, id).unwrap(), AgentPhase::Working);
     }
 
     #[test]
@@ -1054,7 +1054,7 @@ mod tests {
         let cmds = launcher.launched.lock().unwrap();
         let at = cmds[0].iter().position(|a| a == "--resume").expect("resume flag");
         assert_eq!(cmds[0][at + 1], "abc-123", "same conversation");
-        assert_eq!(crate::controller::events::session_phase(&r, id).unwrap(), Phase::Idle);
+        assert_eq!(crate::controller::events::session_phase(&r, id).unwrap(), AgentPhase::Idle);
     }
 
     #[test]

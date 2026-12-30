@@ -280,7 +280,7 @@ pub enum Notification {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Phase {
+pub enum AgentPhase {
     Pending,
     Working,
     WaitingHuman,
@@ -290,10 +290,10 @@ pub enum Phase {
     Failed,
 }
 
-impl Phase {
+impl AgentPhase {
     /// Derived, not stored: true exactly when the worker is blocked on a human.
     pub fn needs_human_input(&self) -> bool {
-        matches!(self, Phase::WaitingHuman | Phase::Idle)
+        matches!(self, AgentPhase::WaitingHuman | AgentPhase::Idle)
     }
 }
 
@@ -390,7 +390,7 @@ pub struct WorkerSessionSpec {
     pub session_name: Option<String>,
 }
 
-/// Only non-derived facts. Phase/needs_human_input are computed from events.
+/// Only non-derived facts. The agent phase and needs_human_input are computed from events.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerSessionStatus {

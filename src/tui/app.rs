@@ -151,7 +151,7 @@ impl App {
         self.snapshot
             .sessions
             .iter()
-            .any(|s| s.phase == crate::model::Phase::Working)
+            .any(|s| s.phase == crate::model::AgentPhase::Working)
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -359,7 +359,7 @@ impl App {
     fn handoff_status(&self, task: TaskId) -> String {
         match self.session_for(task).map(|s| s.phase) {
             None => format!("handing off {task}"),
-            Some(crate::model::Phase::Interrupted) => format!("resuming {task}"),
+            Some(crate::model::AgentPhase::Interrupted) => format!("resuming {task}"),
             Some(_) => format!("{task} is already running"),
         }
     }
@@ -372,7 +372,7 @@ impl App {
     fn open_session(&self, fullscreen: bool) -> Action {
         let Some(task) = self.selected_task() else { return Action::None };
         let Some(session) = self.session_for(task) else { return Action::None };
-        if session.phase == crate::model::Phase::Interrupted {
+        if session.phase == crate::model::AgentPhase::Interrupted {
             return Action::ResumeAndOpen { task, fullscreen };
         }
         let name = session.session_name.clone();
@@ -830,13 +830,13 @@ mod tests {
     #[test]
     fn any_working_only_with_a_working_session() {
         use crate::model::proto::SessionView;
-        use crate::model::Phase;
+        use crate::model::AgentPhase;
         assert!(!App::new(snap()).any_working()); // no sessions
         let mut idle = snap();
-        idle.sessions = vec![SessionView { task: TaskId::new(1), session_name: "s".into(), phase: Phase::Idle, needs_human_input: true }];
+        idle.sessions = vec![SessionView { task: TaskId::new(1), session_name: "s".into(), phase: AgentPhase::Idle, needs_human_input: true }];
         assert!(!App::new(idle).any_working()); // idle is not working
         let mut working = snap();
-        working.sessions = vec![SessionView { task: TaskId::new(1), session_name: "s".into(), phase: Phase::Working, needs_human_input: false }];
+        working.sessions = vec![SessionView { task: TaskId::new(1), session_name: "s".into(), phase: AgentPhase::Working, needs_human_input: false }];
         assert!(App::new(working).any_working());
     }
 
@@ -852,16 +852,16 @@ mod tests {
     #[test]
     fn session_for_finds_matching_session() {
         use crate::model::proto::SessionView;
-        use crate::model::Phase;
+        use crate::model::AgentPhase;
         let mut s = snap(); // existing helper: inbox has task-0001, task-0002
-        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: Phase::WaitingHuman, needs_human_input: true }];
+        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: AgentPhase::WaitingHuman, needs_human_input: true }];
         let app = App::new(s);
-        assert_eq!(app.session_for(TaskId::new(1)).unwrap().phase, Phase::WaitingHuman);
+        assert_eq!(app.session_for(TaskId::new(1)).unwrap().phase, AgentPhase::WaitingHuman);
         assert!(app.session_for(TaskId::new(2)).is_none());
     }
 
     /// A snapshot of four cards in `todo`, with a session per `(task, phase)` pair.
-    fn snap_with_sessions(phases: &[(u32, crate::model::Phase)]) -> Snapshot {
+    fn snap_with_sessions(phases: &[(u32, crate::model::AgentPhase)]) -> Snapshot {
         use crate::controller::{apply::apply, store};
         use crate::model::proto::SessionView;
         let dir = tempfile::tempdir().unwrap();
@@ -889,11 +889,11 @@ mod tests {
 
     #[test]
     fn blocked_after_skips_working_sessions_and_cards_without_one() {
-        use crate::model::Phase;
+        use crate::model::AgentPhase;
         let app = App::new(snap_with_sessions(&[
-            (1, Phase::WaitingHuman),
-            (2, Phase::Working),
-            (4, Phase::Idle),
+            (1, AgentPhase::WaitingHuman),
+            (2, AgentPhase::Working),
+            (4, AgentPhase::Idle),
         ]));
         // task-0003 has no session at all, task-0002 is busy: 1 → 4.
         assert_eq!(app.blocked_after(TaskId::new(1), 1), Some(TaskId::new(4)));
@@ -901,15 +901,15 @@ mod tests {
 
     #[test]
     fn blocked_after_wraps_in_both_directions() {
-        use crate::model::Phase;
-        let app = App::new(snap_with_sessions(&[(1, Phase::Idle), (3, Phase::WaitingHuman)]));
+        use crate::model::AgentPhase;
+        let app = App::new(snap_with_sessions(&[(1, AgentPhase::Idle), (3, AgentPhase::WaitingHuman)]));
         assert_eq!(app.blocked_after(TaskId::new(3), 1), Some(TaskId::new(1)));
         assert_eq!(app.blocked_after(TaskId::new(1), -1), Some(TaskId::new(3)));
     }
 
     #[test]
     fn blocked_after_crosses_columns_in_board_order() {
-        use crate::model::Phase;
+        use crate::model::AgentPhase;
         use crate::model::proto::SessionView;
         let ws = Workspace::with_cards(&["One", "Two", "Three"]);
         let to_column = ws.snapshot().board.columns()[1].id.clone();
@@ -918,7 +918,7 @@ mod tests {
         s.sessions = vec![SessionView {
             task: TaskId::new(3),
             session_name: "kanban-task-0003".into(),
-            phase: Phase::WaitingHuman,
+            phase: AgentPhase::WaitingHuman,
             needs_human_input: true,
         }];
         let app = App::new(s);
@@ -927,29 +927,29 @@ mod tests {
 
     #[test]
     fn blocked_after_ignores_an_interrupted_agent() {
-        use crate::model::Phase;
+        use crate::model::AgentPhase;
         let app = App::new(snap_with_sessions(&[
-            (1, Phase::WaitingHuman),
-            (2, Phase::Interrupted),
+            (1, AgentPhase::WaitingHuman),
+            (2, AgentPhase::Interrupted),
         ]));
         assert_eq!(app.blocked_after(TaskId::new(1), 1), None);
     }
 
     #[test]
     fn blocked_after_finds_nothing_when_only_the_current_card_is_blocked() {
-        use crate::model::Phase;
-        let app = App::new(snap_with_sessions(&[(2, Phase::WaitingHuman)]));
+        use crate::model::AgentPhase;
+        let app = App::new(snap_with_sessions(&[(2, AgentPhase::WaitingHuman)]));
         assert_eq!(app.blocked_after(TaskId::new(2), 1), None);
         assert_eq!(app.blocked_after(TaskId::new(2), -1), None);
     }
 
     #[test]
     fn blocked_after_only_cycles_cards_the_filter_leaves_visible() {
-        use crate::model::Phase;
+        use crate::model::AgentPhase;
         let mut app = App::new(snap_with_sessions(&[
-            (1, Phase::WaitingHuman),
-            (2, Phase::WaitingHuman),
-            (4, Phase::WaitingHuman),
+            (1, AgentPhase::WaitingHuman),
+            (2, AgentPhase::WaitingHuman),
+            (4, AgentPhase::WaitingHuman),
         ]));
         app.on_key(key('/'));
         for c in "our".chars() {
@@ -1139,7 +1139,7 @@ mod tests {
         assert_eq!(app.on_key(key('d')), Action::Send(Intent::ArchiveTask { task: TaskId::new(1) }));
     }
 
-    fn snap_with_phase(phase: crate::model::Phase) -> Snapshot {
+    fn snap_with_phase(phase: crate::model::AgentPhase) -> Snapshot {
         let mut s = snap();
         s.sessions = vec![crate::model::proto::SessionView {
             task: TaskId::new(1),
@@ -1154,13 +1154,13 @@ mod tests {
     fn t_resumes_an_interrupted_session_instead_of_attaching_to_a_dead_one() {
         // Opening a session the machine killed brings it back: attaching to its
         // vanished tmux session would just fail.
-        let mut app = App::new(snap_with_phase(crate::model::Phase::Interrupted));
+        let mut app = App::new(snap_with_phase(crate::model::AgentPhase::Interrupted));
         assert_eq!(app.on_key(key('t')), Action::ResumeAndOpen { task: TaskId::new(1), fullscreen: false });
     }
 
     #[test]
     fn shift_t_resumes_an_interrupted_session_too() {
-        let mut app = App::new(snap_with_phase(crate::model::Phase::Interrupted));
+        let mut app = App::new(snap_with_phase(crate::model::AgentPhase::Interrupted));
         assert_eq!(app.on_key(key('T')), Action::ResumeAndOpen { task: TaskId::new(1), fullscreen: true });
     }
 
@@ -1168,7 +1168,7 @@ mod tests {
     fn t_does_not_resume_a_session_that_is_still_running() {
         // Resume is recovery, not restart: resuming a live agent would run two
         // agents against one task.
-        let mut app = App::new(snap_with_phase(crate::model::Phase::Working));
+        let mut app = App::new(snap_with_phase(crate::model::AgentPhase::Working));
         assert_eq!(app.on_key(key('t')), Action::OpenTerminal("kanban-task-0001".into()));
     }
 
@@ -1187,11 +1187,11 @@ mod tests {
         app.on_key(key('c'));
         assert_eq!(app.status.as_deref(), Some("handing off task-0001"));
 
-        let mut app = App::new(snap_with_phase(crate::model::Phase::Interrupted));
+        let mut app = App::new(snap_with_phase(crate::model::AgentPhase::Interrupted));
         app.on_key(key('c'));
         assert_eq!(app.status.as_deref(), Some("resuming task-0001"));
 
-        let mut app = App::new(snap_with_phase(crate::model::Phase::Working));
+        let mut app = App::new(snap_with_phase(crate::model::AgentPhase::Working));
         app.on_key(key('c'));
         assert_eq!(app.status.as_deref(), Some("task-0001 is already running"));
     }
@@ -1262,9 +1262,9 @@ mod tests {
     #[test]
     fn t_opens_terminal_when_session_present() {
         use crate::model::proto::SessionView;
-        use crate::model::Phase;
+        use crate::model::AgentPhase;
         let mut s = snap();
-        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: Phase::Working, needs_human_input: false }];
+        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: AgentPhase::Working, needs_human_input: false }];
         let mut app = App::new(s);
         assert_eq!(app.on_key(key('t')), Action::OpenTerminal("kanban-task-0001".into()));
     }
@@ -1278,9 +1278,9 @@ mod tests {
     #[test]
     fn shift_t_attaches_fullscreen_when_session_present() {
         use crate::model::proto::SessionView;
-        use crate::model::Phase;
+        use crate::model::AgentPhase;
         let mut s = snap();
-        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: Phase::Working, needs_human_input: false }];
+        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: AgentPhase::Working, needs_human_input: false }];
         let mut app = App::new(s);
         assert_eq!(app.on_key(key('T')), Action::AttachFullscreen("kanban-task-0001".into()));
     }

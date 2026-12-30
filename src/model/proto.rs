@@ -1,6 +1,6 @@
 // proto wire types — Task 1
 
-use crate::model::{Board, ColumnId, Phase, Task, TaskId};
+use crate::model::{Board, ColumnId, AgentPhase, Task, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -135,7 +135,7 @@ pub struct WakeRequest {
 pub struct SessionView {
     pub task: TaskId,
     pub session_name: String,
-    pub phase: Phase,
+    pub phase: AgentPhase,
     pub needs_human_input: bool,
 }
 
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn session_view_round_trips() {
-        let sv = SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: crate::model::Phase::WaitingHuman, needs_human_input: true };
+        let sv = SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: crate::model::AgentPhase::WaitingHuman, needs_human_input: true };
         let back: SessionView = serde_json::from_str(&serde_json::to_string(&sv).unwrap()).unwrap();
         assert_eq!(sv, back);
     }

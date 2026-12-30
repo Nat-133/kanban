@@ -1,6 +1,6 @@
 use crate::controller::activity::{self, ActivityKind, InterruptionReason};
 use crate::controller::store;
-use crate::model::{Phase, TaskId, WorkerEvent};
+use crate::model::{AgentPhase, TaskId, WorkerEvent};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -127,7 +127,7 @@ fn capture_session_metadata(
 
 /// The phase a session is currently in, derived from its state file. A session
 /// with no state file yet is `Pending`.
-pub fn session_phase(root: &Path, id: TaskId) -> anyhow::Result<Phase> {
+pub fn session_phase(root: &Path, id: TaskId) -> anyhow::Result<AgentPhase> {
     let events: Vec<WorkerEvent> = store::load_state(root, id)?.into_iter().collect();
     Ok(crate::controller::derive::derive(&events))
 }
@@ -137,11 +137,11 @@ pub fn session_phase(root: &Path, id: TaskId) -> anyhow::Result<Phase> {
 /// (spinner while working, warning when it needs a human). So every active
 /// phase maps to `doing` and only a clean completion advances to `done`.
 /// None = leave the card where it is.
-fn phase_column(phase: Phase) -> Option<&'static str> {
+fn phase_column(phase: AgentPhase) -> Option<&'static str> {
     match phase {
-        Phase::Working | Phase::WaitingHuman | Phase::Idle | Phase::Failed | Phase::Interrupted => Some("doing"),
-        Phase::Completed => Some("done"),
-        Phase::Pending => None,
+        AgentPhase::Working | AgentPhase::WaitingHuman | AgentPhase::Idle | AgentPhase::Failed | AgentPhase::Interrupted => Some("doing"),
+        AgentPhase::Completed => Some("done"),
+        AgentPhase::Pending => None,
     }
 }
 
@@ -358,7 +358,7 @@ mod tests {
     #[test]
     fn session_phase_is_pending_without_state() {
         let (_d, root, id) = workspace_with_task();
-        assert_eq!(session_phase(&root, id).unwrap(), Phase::Pending);
+        assert_eq!(session_phase(&root, id).unwrap(), AgentPhase::Pending);
     }
 
     #[test]

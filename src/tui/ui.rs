@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::model::{Phase, TaskId};
+use crate::model::{AgentPhase, TaskId};
 use crate::tui::app::{App, Mode};
 
 /// `Working` spinner frames — one entry per render tick. A braille "comet": one
@@ -82,10 +82,10 @@ pub fn render(f: &mut Frame, app: &App, term_screen: Option<&tui_term::vt100::Sc
                     // but on the highlighted card REVERSED would turn that red
                     // into a red background, so drop the colour when selected.
                     let icon = match app.session_for(*task).map(|s| s.phase) {
-                        Some(Phase::Working) => {
+                        Some(AgentPhase::Working) => {
                             Span::raw(format!("{} ", spinner_frame(app.spinner_tick())))
                         }
-                        Some(Phase::Idle | Phase::WaitingHuman | Phase::Failed | Phase::Interrupted) => {
+                        Some(AgentPhase::Idle | AgentPhase::WaitingHuman | AgentPhase::Failed | AgentPhase::Interrupted) => {
                             let icon_style = if selected {
                                 Style::default()
                             } else {
@@ -440,7 +440,7 @@ mod tests {
         assert_eq!(spinner_frame(16), spinner_frame(0)); // wraps
     }
 
-    fn render_with_phase(phase: crate::model::Phase) -> String {
+    fn render_with_phase(phase: crate::model::AgentPhase) -> String {
         use crate::model::proto::SessionView;
         use crate::model::TaskId;
         let mut s = snap(); // card "Buy milk" (task-0001) in inbox
@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn renders_warning_icon_for_needs_human_phases() {
-        for phase in [crate::model::Phase::WaitingHuman, crate::model::Phase::Idle, crate::model::Phase::Failed] {
+        for phase in [crate::model::AgentPhase::WaitingHuman, crate::model::AgentPhase::Idle, crate::model::AgentPhase::Failed] {
             let text = render_with_phase(phase);
             assert!(text.contains("Buy milk"), "{phase:?}: title missing");
             assert!(text.contains(WARNING), "{phase:?}: warning icon missing");
@@ -465,14 +465,14 @@ mod tests {
     fn renders_warning_icon_for_interrupted() {
         // An agent the machine killed needs a human to resume it — same class of
         // attention as an idle prompt, and definitely not a spinner.
-        let text = render_with_phase(crate::model::Phase::Interrupted);
+        let text = render_with_phase(crate::model::AgentPhase::Interrupted);
         assert!(text.contains(WARNING), "interrupted must warn");
         assert!(!text.contains(spinner_frame(0)), "interrupted must not spin");
     }
 
     #[test]
     fn renders_spinner_for_working() {
-        let text = render_with_phase(crate::model::Phase::Working);
+        let text = render_with_phase(crate::model::AgentPhase::Working);
         assert!(text.contains("Buy milk"));
         assert!(text.contains(spinner_frame(0)), "working should show a spinner frame");
         assert!(!text.contains(WARNING), "working must not show the warning icon");
@@ -480,7 +480,7 @@ mod tests {
 
     #[test]
     fn renders_no_status_icon_when_done() {
-        let text = render_with_phase(crate::model::Phase::Completed);
+        let text = render_with_phase(crate::model::AgentPhase::Completed);
         assert!(text.contains("Buy milk"));
         assert!(!text.contains(WARNING), "done must not warn");
         assert!(!text.contains(spinner_frame(8)), "done must not spin"); // ⢹ is spinner-only
@@ -489,9 +489,9 @@ mod tests {
     #[test]
     fn terminal_mode_renders_pty_popup_with_session_title() {
         use crate::model::proto::SessionView;
-        use crate::model::{Phase, TaskId};
+        use crate::model::{AgentPhase, TaskId};
         let mut s = snap();
-        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: Phase::Working, needs_human_input: false }];
+        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: AgentPhase::Working, needs_human_input: false }];
         let mut app = App::new(s);
         app.enter_terminal();
 

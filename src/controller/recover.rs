@@ -11,7 +11,7 @@
 //! an agent on another machine has no pane here at all.
 
 use crate::controller::{events, store};
-use crate::model::{Phase, WorkerEvent, WorkerEventKind};
+use crate::model::{AgentPhase, WorkerEvent, WorkerEventKind};
 use std::path::Path;
 
 /// How long a session may go without a beat before we call it dead. Generous
@@ -21,10 +21,10 @@ const STALE_AFTER: time::Duration = time::Duration::seconds(30);
 /// True for the phases that assert an agent is currently running. Only these are
 /// worth checking: an agent is *expected* to be gone once the work finished, was
 /// already found interrupted, or never started.
-fn claims_to_be_running(phase: Phase) -> bool {
+fn claims_to_be_running(phase: AgentPhase) -> bool {
     match phase {
-        Phase::Working | Phase::WaitingHuman | Phase::Idle => true,
-        Phase::Pending | Phase::Completed | Phase::Interrupted | Phase::Failed => false,
+        AgentPhase::Working | AgentPhase::WaitingHuman | AgentPhase::Idle => true,
+        AgentPhase::Pending | AgentPhase::Completed | AgentPhase::Interrupted | AgentPhase::Failed => false,
     }
 }
 
@@ -105,13 +105,13 @@ mod tests {
     #[test]
     fn a_stale_heartbeat_marks_the_session_interrupted() {
         let (_d, root, id) = working_session();
-        assert_eq!(events::session_phase(&root, id).unwrap(), Phase::Working);
+        assert_eq!(events::session_phase(&root, id).unwrap(), AgentPhase::Working);
         beat_long_ago(&root, id);
 
         let changed = reconcile_liveness(&root).unwrap();
 
         assert!(changed);
-        assert_eq!(events::session_phase(&root, id).unwrap(), Phase::Interrupted);
+        assert_eq!(events::session_phase(&root, id).unwrap(), AgentPhase::Interrupted);
         // Unfinished work: the card stays where it was, it does not advance.
         assert_eq!(column_of(&root, id).as_deref(), Some("doing"));
         assert_eq!(store::load_state(&root, id).unwrap().unwrap().source, "liveness-sweep");
@@ -123,7 +123,7 @@ mod tests {
         // handoff beat on the agent's behalf, so this session is already fresh
         let changed = reconcile_liveness(&root).unwrap();
         assert!(!changed);
-        assert_eq!(events::session_phase(&root, id).unwrap(), Phase::Working);
+        assert_eq!(events::session_phase(&root, id).unwrap(), AgentPhase::Working);
     }
 
     #[test]
@@ -132,7 +132,7 @@ mod tests {
         let (_d, root, id) = working_session();
         std::fs::remove_file(store::heartbeat_path(&root, id)).unwrap();
         assert!(reconcile_liveness(&root).unwrap());
-        assert_eq!(events::session_phase(&root, id).unwrap(), Phase::Interrupted);
+        assert_eq!(events::session_phase(&root, id).unwrap(), AgentPhase::Interrupted);
     }
 
     #[test]
@@ -161,7 +161,7 @@ mod tests {
         std::fs::remove_file(store::heartbeat_path(&root, id)).unwrap();
 
         assert!(!reconcile_liveness(&root).unwrap());
-        assert_eq!(events::session_phase(&root, id).unwrap(), Phase::Completed);
+        assert_eq!(events::session_phase(&root, id).unwrap(), AgentPhase::Completed);
         assert_eq!(column_of(&root, id).as_deref(), Some("done"));
     }
 

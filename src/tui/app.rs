@@ -52,15 +52,10 @@ pub enum Action {
     None,
     Quit,
     Send(Intent),
-    /// Open the named tmux session in the embedded terminal popup.
-    OpenTerminal(String),
-    /// Attach to the named tmux session full-screen (suspending the TUI).
-    AttachFullscreen(String),
-    /// Bring a killed agent back and then open it. The relaunch has to land
-    /// before there is anything to attach to, so the run loop sends the resume
-    /// intent first and opens the session once it succeeds. `fullscreen` carries
-    /// which way the operator asked to open it.
-    ResumeAndOpen { task: TaskId, fullscreen: bool },
+    /// Open the task's terminal: in the embedded popup, or full-screen
+    /// (suspending the TUI). The run loop asks the daemon to make sure the
+    /// terminal exists first, then attaches.
+    OpenTerminal { task: TaskId, fullscreen: bool },
 }
 
 /// The current input mode of the app.
@@ -236,22 +231,12 @@ impl App {
         self.snapshot().sessions.iter().find(|s| s.task == task)
     }
 
-    /// The task a terminal session belongs to. The popup only knows the terminal
-    /// session name, so acting on the task behind it needs this reverse lookup.
-    pub fn task_for_session(&self, session_name: &str) -> Option<TaskId> {
-        self.snapshot()
-            .sessions
-            .iter()
-            .find(|s| s.session_name == session_name)
-            .map(|s| s.task)
-    }
-
     /// Whether `task` has a session blocked on a human that can still be attached
     /// to. An `Interrupted` agent is not blocked — it is gone, and reviving it is
     /// `t`'s job, not something navigation should do behind the operator's back.
     fn is_blocked(&self, task: TaskId) -> bool {
         self.session_for(task)
-            .is_some_and(|s| s.phase.needs_human_input() && !s.session_name.is_empty())
+            .is_some_and(|s| s.phase.needs_human_input())
     }
 
     /// The next (`dir` = 1) or previous (`dir` = -1) blocked task in board order,
@@ -359,24 +344,24 @@ impl App {
     fn handoff_status(&self, task: TaskId) -> String {
         match self.session_for(task).map(|s| s.phase) {
             None => format!("handing off {task}"),
-            Some(crate::model::AgentPhase::Interrupted) => format!("resuming {task}"),
+            Some(
+                crate::model::AgentPhase::Interrupted
+                | crate::model::AgentPhase::Exited
+                | crate::model::AgentPhase::Failed,
+            ) => format!("resuming {task}"),
             Some(_) => format!("{task} is already running"),
         }
     }
 
-    /// Open the selected task's worker session. An interrupted agent — one a
-    /// crash or shutdown killed — has no terminal session left to attach to, so
-    /// opening it resumes it first; the caller attaches once the relaunch lands.
-    /// A running agent is attached to directly, never resumed, so opening a
-    /// session can't put two agents on one task.
+    /// Open the selected task's terminal. Any task has one: the daemon creates a
+    /// shell session for a task that was never handed off. Opening never
+    /// resumes an agent — that is re-handoff's job (`c`, or `Ctrl+G r`) — so a
+    /// look at an interrupted task can't put an agent back to work.
     fn open_session(&self, fullscreen: bool) -> Action {
-        let Some(task) = self.selected_task() else { return Action::None };
-        let Some(session) = self.session_for(task) else { return Action::None };
-        if session.phase == crate::model::AgentPhase::Interrupted {
-            return Action::ResumeAndOpen { task, fullscreen };
+        match self.selected_task() {
+            Some(task) => Action::OpenTerminal { task, fullscreen },
+            None => Action::None,
         }
-        let name = session.session_name.clone();
-        if fullscreen { Action::AttachFullscreen(name) } else { Action::OpenTerminal(name) }
     }
 
     /// Refresh the history fields after the board or the filter changed, and
@@ -543,6 +528,10 @@ impl App {
             KeyCode::Char('J') => self.reorder(1),
             KeyCode::Char('d') => match self.selected_task() {
                 Some(t) => Action::Send(Intent::ArchiveTask { task: t }),
+                None => Action::None,
+            },
+            KeyCode::Char('D') => match self.selected_task() {
+                Some(t) => Action::Send(Intent::CompleteTask { task: t }),
                 None => Action::None,
             },
             KeyCode::Char('c') => {
@@ -833,10 +822,10 @@ mod tests {
         use crate::model::AgentPhase;
         assert!(!App::new(snap()).any_working()); // no sessions
         let mut idle = snap();
-        idle.sessions = vec![SessionView { task: TaskId::new(1), session_name: "s".into(), phase: AgentPhase::Idle, needs_human_input: true }];
+        idle.sessions = vec![SessionView { task: TaskId::new(1), phase: AgentPhase::Idle }];
         assert!(!App::new(idle).any_working()); // idle is not working
         let mut working = snap();
-        working.sessions = vec![SessionView { task: TaskId::new(1), session_name: "s".into(), phase: AgentPhase::Working, needs_human_input: false }];
+        working.sessions = vec![SessionView { task: TaskId::new(1), phase: AgentPhase::Working }];
         assert!(App::new(working).any_working());
     }
 
@@ -854,7 +843,7 @@ mod tests {
         use crate::model::proto::SessionView;
         use crate::model::AgentPhase;
         let mut s = snap(); // existing helper: inbox has task-0001, task-0002
-        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: AgentPhase::WaitingHuman, needs_human_input: true }];
+        s.sessions = vec![SessionView { task: TaskId::new(1), phase: AgentPhase::WaitingHuman }];
         let app = App::new(s);
         assert_eq!(app.session_for(TaskId::new(1)).unwrap().phase, AgentPhase::WaitingHuman);
         assert!(app.session_for(TaskId::new(2)).is_none());
@@ -877,9 +866,7 @@ mod tests {
                 .iter()
                 .map(|(n, phase)| SessionView {
                     task: TaskId::new(*n),
-                    session_name: format!("kanban-task-{n:04}"),
                     phase: *phase,
-                    needs_human_input: phase.needs_human_input(),
                 })
                 .collect(),
             descriptions: Default::default(),
@@ -917,9 +904,7 @@ mod tests {
         let mut s = ws.snapshot();
         s.sessions = vec![SessionView {
             task: TaskId::new(3),
-            session_name: "kanban-task-0003".into(),
             phase: AgentPhase::WaitingHuman,
-            needs_human_input: true,
         }];
         let app = App::new(s);
         assert_eq!(app.blocked_after(TaskId::new(1), 1), Some(TaskId::new(3)));
@@ -1143,33 +1128,24 @@ mod tests {
         let mut s = snap();
         s.sessions = vec![crate::model::proto::SessionView {
             task: TaskId::new(1),
-            session_name: "kanban-task-0001".into(),
             phase,
-            needs_human_input: phase.needs_human_input(),
         }];
         s
     }
 
     #[test]
-    fn t_resumes_an_interrupted_session_instead_of_attaching_to_a_dead_one() {
-        // Opening a session the machine killed brings it back: attaching to its
-        // vanished tmux session would just fail.
+    fn t_reattaches_to_an_interrupted_task_without_resuming_it() {
+        // The terminal outlives the agent, so there is something to attach to;
+        // bringing the agent back is re-handoff's job, not a look's.
         let mut app = App::new(snap_with_phase(crate::model::AgentPhase::Interrupted));
-        assert_eq!(app.on_key(key('t')), Action::ResumeAndOpen { task: TaskId::new(1), fullscreen: false });
+        assert_eq!(app.on_key(key('t')), Action::OpenTerminal { task: TaskId::new(1), fullscreen: false });
+        assert_eq!(app.on_key(key('T')), Action::OpenTerminal { task: TaskId::new(1), fullscreen: true });
     }
 
     #[test]
-    fn shift_t_resumes_an_interrupted_session_too() {
-        let mut app = App::new(snap_with_phase(crate::model::AgentPhase::Interrupted));
-        assert_eq!(app.on_key(key('T')), Action::ResumeAndOpen { task: TaskId::new(1), fullscreen: true });
-    }
-
-    #[test]
-    fn t_does_not_resume_a_session_that_is_still_running() {
-        // Resume is recovery, not restart: resuming a live agent would run two
-        // agents against one task.
+    fn shift_d_marks_the_selected_task_done() {
         let mut app = App::new(snap_with_phase(crate::model::AgentPhase::Working));
-        assert_eq!(app.on_key(key('t')), Action::OpenTerminal("kanban-task-0001".into()));
+        assert_eq!(app.on_key(shift('D')), Action::Send(Intent::CompleteTask { task: TaskId::new(1) }));
     }
 
     #[test]
@@ -1264,15 +1240,15 @@ mod tests {
         use crate::model::proto::SessionView;
         use crate::model::AgentPhase;
         let mut s = snap();
-        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: AgentPhase::Working, needs_human_input: false }];
+        s.sessions = vec![SessionView { task: TaskId::new(1), phase: AgentPhase::Working }];
         let mut app = App::new(s);
-        assert_eq!(app.on_key(key('t')), Action::OpenTerminal("kanban-task-0001".into()));
+        assert_eq!(app.on_key(key('t')), Action::OpenTerminal { task: TaskId::new(1), fullscreen: false });
     }
 
     #[test]
-    fn t_without_session_is_noop() {
+    fn t_opens_a_terminal_for_a_task_never_handed_off() {
         let mut app = App::new(snap()); // no sessions
-        assert_eq!(app.on_key(key('t')), Action::None);
+        assert_eq!(app.on_key(key('t')), Action::OpenTerminal { task: TaskId::new(1), fullscreen: false });
     }
 
     #[test]
@@ -1280,15 +1256,9 @@ mod tests {
         use crate::model::proto::SessionView;
         use crate::model::AgentPhase;
         let mut s = snap();
-        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: AgentPhase::Working, needs_human_input: false }];
+        s.sessions = vec![SessionView { task: TaskId::new(1), phase: AgentPhase::Working }];
         let mut app = App::new(s);
-        assert_eq!(app.on_key(key('T')), Action::AttachFullscreen("kanban-task-0001".into()));
-    }
-
-    #[test]
-    fn shift_t_without_session_is_noop() {
-        let mut app = App::new(snap()); // no sessions
-        assert_eq!(app.on_key(key('T')), Action::None);
+        assert_eq!(app.on_key(key('T')), Action::OpenTerminal { task: TaskId::new(1), fullscreen: true });
     }
 
     #[test]

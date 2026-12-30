@@ -1,6 +1,7 @@
 // types — Tasks 1–6
 
 pub mod proto;
+pub mod terminal;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -285,7 +286,11 @@ pub enum AgentPhase {
     Working,
     WaitingHuman,
     Idle,
-    Completed,
+    /// The agent exited cleanly. The task is not finished by this: done is the
+    /// operator's call, so the card stays where it is. Written as `completed`,
+    /// its name before the terminal outlived the agent.
+    #[serde(rename = "completed")]
+    Exited,
     Interrupted,
     Failed,
 }
@@ -386,8 +391,8 @@ pub struct WorkerSessionSpec {
     pub workdir: Option<PathBuf>,
     #[serde(default)]
     pub command: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_name: Option<String>,
+    // No terminal session name: it is `SessionName::for_task(task_ref)`, derived
+    // rather than stored. An older file's `sessionName` is ignored on load.
 }
 
 /// Only non-derived facts. The agent phase and needs_human_input are computed from events.
@@ -538,15 +543,29 @@ pub struct WorkerConfig {
     /// Model passed as `--model`; opus when unset.
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
     pub terminal: TerminalConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalConfig {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default = "default_terminal_kind")]
     pub kind: String,
-    pub session_name: String,
+    /// Ignored. The terminal belongs to the task, not the worker, so its name is
+    /// `SessionName::for_task`. Kept so older configs still load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+}
+
+fn default_terminal_kind() -> String {
+    "tmux".to_string()
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self { kind: default_terminal_kind(), session_name: None }
+    }
 }
 
 #[cfg(test)]
@@ -777,6 +796,26 @@ status:
     }
 
     #[test]
+    fn a_session_written_before_the_split_still_loads() {
+        // Its terminal name is derived now; the stored one is ignored.
+        let yaml = "\
+apiVersion: kanban.local/v1alpha1
+kind: WorkerSession
+metadata:
+  name: task-0001-claude
+spec:
+  taskRef: task-0001
+  worker: claude
+  workspace: /x
+  command: [kanban, agent]
+  sessionName: kanban-task-0001
+";
+        let s: WorkerSession = serde_yml::from_str(yaml).unwrap();
+        assert_eq!(s.spec.task_ref, TaskId::new(1));
+        assert!(!serde_yml::to_string(&s).unwrap().contains("sessionName"));
+    }
+
+    #[test]
     fn config_parses() {
         let yaml = "\
 agents:
@@ -795,7 +834,7 @@ workers:
         assert_eq!(cfg.agents.base_dirs, vec!["~/vcs/*".to_string()]);
         let w = cfg.workers.get("claude").unwrap();
         assert_eq!(w.command, "claude");
-        assert_eq!(w.terminal.session_name, "kanban-{task_id}");
+        assert_eq!(w.terminal.session_name.as_deref(), Some("kanban-{task_id}"));
     }
 
     #[test]

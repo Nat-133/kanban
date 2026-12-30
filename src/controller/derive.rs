@@ -8,7 +8,7 @@ pub fn derive(events: &[WorkerEvent]) -> AgentPhase {
         Some(WorkerEventKind::Started | WorkerEventKind::Working) => AgentPhase::Working,
         Some(WorkerEventKind::HumanInputRequired(Notification::PermissionPrompt)) => AgentPhase::WaitingHuman,
         Some(WorkerEventKind::HumanInputRequired(Notification::IdlePrompt)) => AgentPhase::Idle,
-        Some(WorkerEventKind::Completed) => AgentPhase::Completed,
+        Some(WorkerEventKind::Completed) => AgentPhase::Exited,
         Some(WorkerEventKind::Interrupted) => AgentPhase::Interrupted,
         Some(WorkerEventKind::Failed) => AgentPhase::Failed,
     }
@@ -55,7 +55,7 @@ mod tests {
     #[test]
     fn completed_and_failed() {
         let c = events("  - {type: completed, source: c, observedAt: \"2026-06-17T10:00:00Z\"}\n");
-        assert_eq!(derive(&c), AgentPhase::Completed);
+        assert_eq!(derive(&c), AgentPhase::Exited);
         let f = events("  - {type: failed, source: c, observedAt: \"2026-06-17T10:00:00Z\"}\n");
         assert_eq!(derive(&f), AgentPhase::Failed);
     }

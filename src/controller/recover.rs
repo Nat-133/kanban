@@ -24,7 +24,7 @@ const STALE_AFTER: time::Duration = time::Duration::seconds(30);
 fn claims_to_be_running(phase: AgentPhase) -> bool {
     match phase {
         AgentPhase::Working | AgentPhase::WaitingHuman | AgentPhase::Idle => true,
-        AgentPhase::Pending | AgentPhase::Completed | AgentPhase::Interrupted | AgentPhase::Failed => false,
+        AgentPhase::Pending | AgentPhase::Exited | AgentPhase::Interrupted | AgentPhase::Failed => false,
     }
 }
 
@@ -40,8 +40,7 @@ pub fn reconcile_liveness(root: &Path) -> anyhow::Result<bool> {
             continue;
         }
         let beat = store::read_heartbeat(root, id);
-        let now = time::OffsetDateTime::now_utc();
-        if beat.is_some_and(|b| now - b < STALE_AFTER) {
+        if beat_is_fresh(beat) {
             continue;
         }
         tracing::warn!(task = %id, last_beat = ?beat,
@@ -51,6 +50,24 @@ pub fn reconcile_liveness(root: &Path) -> anyhow::Result<bool> {
         any = true;
     }
     Ok(any)
+}
+
+fn beat_is_fresh(beat: Option<time::OffsetDateTime>) -> bool {
+    beat.is_some_and(|b| time::OffsetDateTime::now_utc() - b < STALE_AFTER)
+}
+
+/// Whether the task's agent is running: its supervisor is still beating and no
+/// exit has been recorded since. The only liveness test anything should act on.
+/// The task's terminal is no evidence either way, since the operator's shells
+/// keep it up after the agent has gone.
+///
+/// `Pending` with a fresh beat counts as running: the launch is in flight (the
+/// controller beats on the agent's behalf at launch) and the agent hasn't
+/// reported yet, and starting a second one now would kill the first.
+pub fn agent_running(root: &Path, id: crate::model::TaskId) -> anyhow::Result<bool> {
+    let phase = events::session_phase(root, id)?;
+    let launched = claims_to_be_running(phase) || phase == AgentPhase::Pending;
+    Ok(launched && beat_is_fresh(store::read_heartbeat(root, id)))
 }
 
 fn interrupted_event() -> WorkerEvent {
@@ -67,15 +84,8 @@ mod tests {
     use super::*;
     use crate::controller::{apply::apply, handoff};
     use crate::model::proto::Intent;
-    use crate::model::{TaskId, WorkerSession};
-
-    /// A launcher that just records the launch; liveness no longer comes from it.
-    struct Alive;
-    impl handoff::Launcher for Alive {
-        fn launch(&self, _s: &WorkerSession, _n: &str) -> anyhow::Result<()> { Ok(()) }
-        fn kill(&self, _n: &str) {}
-        fn is_alive(&self, _n: &str) -> bool { true }
-    }
+    use crate::controller::tmux::fake::FakeMux;
+    use crate::model::TaskId;
 
     /// Workspace with task 1 handed off and mid-work.
     fn working_session() -> (tempfile::TempDir, std::path::PathBuf, TaskId) {
@@ -84,7 +94,7 @@ mod tests {
         store::init_workspace(&root).unwrap();
         apply(&root, Intent::CreateTask { text: "A".into(), column: "todo".parse().unwrap() }).unwrap();
         let id = TaskId::new(1);
-        handoff::handoff(&root, id, "claude", &Alive).unwrap();
+        handoff::handoff(&root, id, "claude", &FakeMux::default()).unwrap();
         store::set_state_for_test(&root, id, WorkerEventKind::Working);
         events::ingest_session(&root, id).unwrap();
         (dir, root, id)
@@ -152,17 +162,19 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_session_is_never_reopened_by_the_sweep() {
+    fn an_exited_session_is_never_swept() {
         // The human exited deliberately; the agent is gone by design and its beat
-        // with it. The sweep must not drag a finished ticket back out of `done`.
+        // with it. That is not an interruption, and exiting doesn't finish the
+        // task: the card stays where it was.
         let (_d, root, id) = working_session();
         store::set_state_for_test(&root, id, WorkerEventKind::Completed);
         events::ingest_session(&root, id).unwrap();
         std::fs::remove_file(store::heartbeat_path(&root, id)).unwrap();
 
         assert!(!reconcile_liveness(&root).unwrap());
-        assert_eq!(events::session_phase(&root, id).unwrap(), AgentPhase::Completed);
-        assert_eq!(column_of(&root, id).as_deref(), Some("done"));
+        assert_eq!(events::session_phase(&root, id).unwrap(), AgentPhase::Exited);
+        assert_eq!(column_of(&root, id).as_deref(), Some("doing"));
+        assert!(!agent_running(&root, id).unwrap());
     }
 
     #[test]

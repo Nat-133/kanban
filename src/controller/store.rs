@@ -50,7 +50,6 @@ workers:
     command: claude
     terminal:
       type: tmux
-      sessionName: kanban-{task_id}
 contexts:
   default:
     allow:

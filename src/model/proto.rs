@@ -26,14 +26,20 @@ pub enum Intent {
     ReorderCard { task: TaskId, position: usize },
     ArchiveTask { task: TaskId },
     Handoff { task: TaskId, worker: String },
-    /// Relaunch an interrupted worker, continuing its own transcript. Operator-
-    /// triggered recovery after a crash or shutdown killed the agent.
-    ResumeSession { task: TaskId },
     /// Tear the worker's terminal down and hand the task off again from scratch —
     /// fresh hook settings, handoff and launch command — while continuing the
     /// agent's own transcript. How a change to what a session is given (new hooks,
     /// a widened allowlist) reaches an agent that is mid-conversation.
     Rehandoff { task: TaskId },
+    /// Make sure the task's terminal (its tmux session) exists, so the TUI can
+    /// attach to it. Creates a shell session in the task's `work/` if there is
+    /// none, and brings the agent's window forward if there is one. Never
+    /// launches or resumes the agent.
+    OpenTerminal { task: TaskId },
+    /// The operator says the task is done: move its card to `done` and tear its
+    /// terminal down, stopping the agent if it is still running. Exiting the
+    /// agent never does this on its own.
+    CompleteTask { task: TaskId },
     SetProfile { task: TaskId, profile: String },
     /// Read one of a task's documents. Answered with `Response::Doc`. Read-only.
     GetDoc { task: TaskId, doc: DocKind },
@@ -129,14 +135,14 @@ pub struct WakeRequest {
     pub task: TaskId,
 }
 
-/// A worker session as surfaced in a board snapshot: identity plus derived phase.
+/// A worker session as surfaced in a board snapshot: the task and its agent's
+/// derived phase. The terminal's name is `SessionName::for_task(task)`, so it
+/// isn't sent, and whether it needs a human follows from the phase.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionView {
     pub task: TaskId,
-    pub session_name: String,
     pub phase: AgentPhase,
-    pub needs_human_input: bool,
 }
 
 #[cfg(test)]
@@ -167,12 +173,16 @@ mod tests {
     }
 
     #[test]
-    fn resume_session_intent_round_trips() {
-        let i = Intent::ResumeSession { task: TaskId::new(1) };
-        let j = serde_json::to_string(&i).unwrap();
-        let back: Intent = serde_json::from_str(&j).unwrap();
-        assert_eq!(i, back);
-        assert!(j.contains("\"type\":\"resumeSession\""));
+    fn terminal_intents_round_trip() {
+        for (i, tag) in [
+            (Intent::OpenTerminal { task: TaskId::new(1) }, "openTerminal"),
+            (Intent::CompleteTask { task: TaskId::new(1) }, "completeTask"),
+        ] {
+            let j = serde_json::to_string(&i).unwrap();
+            let back: Intent = serde_json::from_str(&j).unwrap();
+            assert_eq!(i, back);
+            assert!(j.contains(&format!("\"type\":\"{tag}\"")), "{j}");
+        }
     }
 
     #[test]
@@ -184,7 +194,7 @@ mod tests {
 
     #[test]
     fn session_view_round_trips() {
-        let sv = SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: crate::model::AgentPhase::WaitingHuman, needs_human_input: true };
+        let sv = SessionView { task: TaskId::new(1), phase: crate::model::AgentPhase::WaitingHuman };
         let back: SessionView = serde_json::from_str(&serde_json::to_string(&sv).unwrap()).unwrap();
         assert_eq!(sv, back);
     }

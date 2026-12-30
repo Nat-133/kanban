@@ -116,7 +116,7 @@ pub fn render(f: &mut Frame, app: &App, term_screen: Option<&tui_term::vt100::Sc
         Paragraph::new(status.as_str())
     } else {
         Paragraph::new(
-            "h/l/j/k move · H/L move card · J/K reorder · a add · e edit · / search · c hand off · t open agent · d archive · ? help · q quit",
+            "h/l/j/k move · H/L move card · J/K reorder · a add · e edit · / search · c hand off · t terminal · D done · d archive · ? help · q quit",
         )
         .style(Style::default().fg(Color::DarkGray))
     };
@@ -148,10 +148,12 @@ pub fn render(f: &mut Frame, app: &App, term_screen: Option<&tui_term::vt100::Sc
                 "  Enter        open task detail (e edits description)",
                 "  c            hand off selected task (resumes it if it",
                 "               already has a session)",
-                "  t / T        open the agent's session (popup / fullscreen);",
-                "               resumes it first if it was interrupted",
-                "  in the popup: Ctrl+G q closes, r re-hands off,",
-                "               n / p jump to the next / previous blocked card",
+                "  t / T        open the task's terminal (popup / fullscreen);",
+                "               a shell if it has no agent; never resumes it",
+                "  in the popup: Ctrl+G q closes, r re-hands off (resumes),",
+                "               d marks done, n / p jump to the next /",
+                "               previous blocked card",
+                "  D            mark done: card to done, terminal closed",
                 "  d            archive selected task",
                 "  ?            toggle this help",
                 "  q            quit",
@@ -230,8 +232,7 @@ pub fn render(f: &mut Frame, app: &App, term_screen: Option<&tui_term::vt100::Sc
             if let Some(screen) = term_screen {
                 let title = app
                     .selected_task()
-                    .and_then(|t| app.session_for(t).map(|s| (t, s.session_name.clone())))
-                    .map(|(task, session_name)| terminal_popup_title(app, task, &session_name))
+                    .map(|task| terminal_popup_title(app, task))
                     .unwrap_or_else(|| "terminal".to_string());
                 crate::tui::term::render_terminal_popup(f, f.area(), screen, &title);
             }
@@ -267,10 +268,10 @@ fn task_title(app: &App, task: TaskId) -> Option<String> {
 
 /// The popup border identifies the agent for a human, so it leads with the task's
 /// title; the tmux session name is only a fallback for a task the snapshot lost.
-fn terminal_popup_title(app: &App, task: TaskId, session_name: &str) -> String {
+fn terminal_popup_title(app: &App, task: TaskId) -> String {
     match task_title(app, task) {
         Some(title) => format!("{task}: {title}"),
-        None => session_name.to_string(),
+        None => crate::model::terminal::SessionName::for_task(task).to_string(),
     }
 }
 
@@ -444,7 +445,7 @@ mod tests {
         use crate::model::proto::SessionView;
         use crate::model::TaskId;
         let mut s = snap(); // card "Buy milk" (task-0001) in inbox
-        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase, needs_human_input: phase.needs_human_input() }];
+        s.sessions = vec![SessionView { task: TaskId::new(1), phase }];
         let app = App::new(s);
         let backend = TestBackend::new(160, 30);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -480,7 +481,7 @@ mod tests {
 
     #[test]
     fn renders_no_status_icon_when_done() {
-        let text = render_with_phase(crate::model::AgentPhase::Completed);
+        let text = render_with_phase(crate::model::AgentPhase::Exited);
         assert!(text.contains("Buy milk"));
         assert!(!text.contains(WARNING), "done must not warn");
         assert!(!text.contains(spinner_frame(8)), "done must not spin"); // ⢹ is spinner-only
@@ -491,7 +492,7 @@ mod tests {
         use crate::model::proto::SessionView;
         use crate::model::{AgentPhase, TaskId};
         let mut s = snap();
-        s.sessions = vec![SessionView { task: TaskId::new(1), session_name: "kanban-task-0001".into(), phase: AgentPhase::Working, needs_human_input: false }];
+        s.sessions = vec![SessionView { task: TaskId::new(1), phase: AgentPhase::Working }];
         let mut app = App::new(s);
         app.enter_terminal();
 
@@ -511,7 +512,7 @@ mod tests {
         use crate::model::TaskId;
         let app = App::new(snap());
         assert_eq!(
-            terminal_popup_title(&app, TaskId::new(99), "kanban-task-0099"),
+            terminal_popup_title(&app, TaskId::new(99)),
             "kanban-task-0099"
         );
     }

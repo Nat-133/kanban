@@ -132,18 +132,21 @@ pub fn session_phase(root: &Path, id: TaskId) -> anyhow::Result<AgentPhase> {
     Ok(crate::controller::derive::derive(&events))
 }
 
-/// Board column for a derived phase. The board has only the workflow stages
-/// (todo / doing / done); the card's *icon* conveys the live agent state
-/// (spinner while working, warning when it needs a human). So every active
-/// phase maps to `doing` and only a clean completion advances to `done`.
-/// None = leave the card where it is.
+/// The column a running agent puts its card in. The board has only the workflow
+/// stages (todo / doing / done); the card's *icon* conveys the live agent state
+/// (spinner while working, warning when it needs a human). An agent can only
+/// pull its card into `doing`: done is the operator's call (`CompleteTask`), so
+/// no phase advances a card to `done`, and an agent that exits leaves its card
+/// where it is. None = leave the card where it is.
 fn phase_column(phase: AgentPhase) -> Option<&'static str> {
     match phase {
-        AgentPhase::Working | AgentPhase::WaitingHuman | AgentPhase::Idle | AgentPhase::Failed | AgentPhase::Interrupted => Some("doing"),
-        AgentPhase::Completed => Some("done"),
-        AgentPhase::Pending => None,
+        AgentPhase::Working | AgentPhase::WaitingHuman | AgentPhase::Idle | AgentPhase::Failed | AgentPhase::Interrupted => Some(DOING),
+        AgentPhase::Exited | AgentPhase::Pending => None,
     }
 }
+
+pub const DOING: &str = "doing";
+pub const DONE: &str = "done";
 
 /// Re-read a session's state and move its card to match. Level-triggered and
 /// idempotent: returns true only when the card actually changed column, so
@@ -155,6 +158,11 @@ pub fn ingest_session(root: &Path, id: TaskId) -> anyhow::Result<bool> {
     if archived {
         return Ok(false);
     }
+    // A done card stays done whatever its agent says. Marking a task done kills
+    // its agent, and the agent's dying words must not drag the card back.
+    if column_of(root, id)?.as_deref() == Some(DONE) {
+        return Ok(false);
+    }
     let phase = session_phase(root, id)?;
     match phase_column(phase) {
         Some(col) => move_card_to(root, id, col),
@@ -162,8 +170,14 @@ pub fn ingest_session(root: &Path, id: TaskId) -> anyhow::Result<bool> {
     }
 }
 
+/// The column `id`'s card is in, if it is on the board.
+fn column_of(root: &Path, id: TaskId) -> anyhow::Result<Option<String>> {
+    let board = store::load_board(root)?;
+    Ok(board.cards().iter().find(|(_, v)| v.contains(&id)).map(|(c, _)| c.to_string()))
+}
+
 /// Move `id` to `column` if it isn't already there. Returns true iff the board changed.
-fn move_card_to(root: &Path, id: TaskId, column: &str) -> anyhow::Result<bool> {
+pub fn move_card_to(root: &Path, id: TaskId, column: &str) -> anyhow::Result<bool> {
     use crate::model::{Board, RawBoard};
     let col = column.parse().map_err(|_| anyhow::anyhow!("bad column id: {column}"))?;
     let mut raw: RawBoard = store::load_board(root)?.into();
@@ -221,14 +235,6 @@ mod tests {
     use super::*;
     use crate::model::{Notification, TaskId, WorkerEventKind};
 
-    /// A launcher that pretends every session starts and stays alive.
-    struct NoLaunch;
-    impl crate::controller::handoff::Launcher for NoLaunch {
-        fn launch(&self, _s: &crate::model::WorkerSession, _n: &str) -> anyhow::Result<()> { Ok(()) }
-        fn kill(&self, _n: &str) {}
-        fn is_alive(&self, _n: &str) -> bool { true }
-    }
-
     /// Create task 1 in `todo` in a fresh workspace.
     fn workspace_with_task() -> (tempfile::TempDir, std::path::PathBuf, TaskId) {
         use crate::controller::apply::apply;
@@ -243,7 +249,7 @@ mod tests {
     /// As above, but handed off so `session.yaml` exists.
     fn workspace_with_session() -> (tempfile::TempDir, std::path::PathBuf, TaskId) {
         let (dir, root, id) = workspace_with_task();
-        crate::controller::handoff::handoff(&root, id, "claude", &NoLaunch).unwrap();
+        crate::controller::handoff::handoff(&root, id, "claude", &crate::controller::tmux::fake::FakeMux::default()).unwrap();
         (dir, root, id)
     }
 
@@ -309,11 +315,27 @@ mod tests {
     }
 
     #[test]
-    fn ingest_completed_advances_to_done() {
+    fn an_agent_exiting_leaves_its_card_where_it_is() {
+        // Exiting Claude doesn't finish the task; only the operator does.
         let (_d, root, id) = workspace_with_task();
-        store::set_state_for_test(&root, id, WorkerEventKind::Completed);
+        store::set_state_for_test(&root, id, WorkerEventKind::Working);
         ingest_session(&root, id).unwrap();
-        assert_eq!(column_of(&root, id).as_deref(), Some("done"));
+        store::set_state_for_test(&root, id, WorkerEventKind::Completed);
+        assert!(!ingest_session(&root, id).unwrap());
+        assert_eq!(column_of(&root, id).as_deref(), Some("doing"));
+    }
+
+    #[test]
+    fn no_agent_event_moves_a_card_out_of_done() {
+        // Done kills the agent; whatever it reports on the way out must not
+        // bounce the card back to doing.
+        let (_d, root, id) = workspace_with_task();
+        move_card_to(&root, id, DONE).unwrap();
+        for kind in [WorkerEventKind::Interrupted, WorkerEventKind::Working, WorkerEventKind::Failed] {
+            store::set_state_for_test(&root, id, kind);
+            assert!(!ingest_session(&root, id).unwrap());
+            assert_eq!(column_of(&root, id).as_deref(), Some("done"));
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // async event loop — Task 5
 
-use crate::model::proto::Response;
+use crate::model::proto::{Intent, Response};
+use crate::model::TaskId;
 use crate::tui::app::{Action, App, Mode};
 use crate::tui::client::Client;
 use crate::tui::term::{
@@ -88,11 +89,13 @@ fn set_mouse_capture(on: bool) {
 enum Post {
     Nothing,
     Close,
-    Fullscreen(String),
-    /// Re-hand off the task behind the popup's session, then re-attach.
-    Rehandoff(String),
+    Fullscreen(TaskId),
+    /// Re-hand off the task behind the popup, then re-attach.
+    Rehandoff(TaskId),
+    /// Mark the task behind the popup done, which tears its terminal down.
+    Done(TaskId),
     /// Move the popup to the next/previous blocked session.
-    JumpBlocked(String, isize),
+    JumpBlocked(TaskId, isize),
 }
 
 async fn run_loop(terminal: &mut Term, base: String) -> anyhow::Result<()> {
@@ -150,16 +153,20 @@ async fn run_loop(terminal: &mut Term, base: String) -> anyhow::Result<()> {
                             let post = if let Some(t) = term.as_mut() {
                                 let (armed, action) = handle_prefixed_key(t.prefix_armed, key);
                                 t.prefix_armed = armed;
-                                match action {
-                                    TermAction::Forward(bytes) => {
+                                match (action, t.task()) {
+                                    (TermAction::Forward(bytes), _) => {
                                         let _ = t.write_input(&bytes);
                                         Post::Nothing
                                     }
-                                    TermAction::None => Post::Nothing,
-                                    TermAction::Close => Post::Close,
-                                    TermAction::Fullscreen => Post::Fullscreen(t.name().to_string()),
-                                    TermAction::Rehandoff => Post::Rehandoff(t.name().to_string()),
-                                    TermAction::JumpBlocked(dir) => Post::JumpBlocked(t.name().to_string(), dir),
+                                    (TermAction::None, _) => Post::Nothing,
+                                    (TermAction::Close, _) => Post::Close,
+                                    (TermAction::Fullscreen, Some(task)) => Post::Fullscreen(task),
+                                    (TermAction::Rehandoff, Some(task)) => Post::Rehandoff(task),
+                                    (TermAction::Done, Some(task)) => Post::Done(task),
+                                    (TermAction::JumpBlocked(dir), Some(task)) => Post::JumpBlocked(task, dir),
+                                    // A popup that isn't a task's terminal has
+                                    // no task to act on.
+                                    (_, None) => Post::Nothing,
                                 }
                             } else {
                                 Post::Nothing
@@ -172,53 +179,48 @@ async fn run_loop(terminal: &mut Term, base: String) -> anyhow::Result<()> {
                                     app.exit_terminal();
                                     refresh(&client, &mut app).await;
                                 }
-                                // Killing the terminal is what a re-handoff does,
-                                // so drop the popup first: its PTY is attached to
-                                // the session about to die.
-                                Post::Rehandoff(name) => {
+                                // A re-handoff replaces the agent's window in
+                                // place, but a pre-split session is killed and
+                                // recreated, so drop the popup first and
+                                // re-attach once the relaunch has landed.
+                                Post::Rehandoff(task) => {
                                     term = None;
                                     set_mouse_capture(false);
                                     app.exit_terminal();
-                                    match app.task_for_session(&name) {
-                                        Some(task) => {
-                                            match client.send(crate::model::proto::Intent::Rehandoff { task }).await {
-                                                Ok(Response::Ok { .. }) => {
-                                                    refresh(&client, &mut app).await;
-                                                    app.status = Some(format!("re-handed off {task}"));
-                                                    // The name is recomputed from
-                                                    // config, so re-read it rather
-                                                    // than reusing the dead one.
-                                                    let name = app
-                                                        .session_for(task)
-                                                        .map(|s| s.session_name.clone())
-                                                        .filter(|n| !n.is_empty());
-                                                    if let Some(name) = name {
-                                                        open_terminal_popup(&name, terminal, &mut term, &mut app, &redraw_tx);
-                                                    }
-                                                }
-                                                Ok(Response::Error { message }) => app.status = Some(message),
-                                                Ok(_) => refresh(&client, &mut app).await,
-                                                Err(e) => app.status = Some(e.to_string()),
-                                            }
+                                    match client.send(Intent::Rehandoff { task }).await {
+                                        Ok(Response::Ok { .. }) => {
+                                            refresh(&client, &mut app).await;
+                                            app.status = Some(format!("re-handed off {task}"));
+                                            open_terminal_popup(task, terminal, &mut term, &mut app, &redraw_tx);
                                         }
-                                        None => app.status = Some(format!("no task owns session {name}")),
+                                        Ok(Response::Error { message }) => app.status = Some(message),
+                                        Ok(_) => refresh(&client, &mut app).await,
+                                        Err(e) => app.status = Some(e.to_string()),
+                                    }
+                                }
+                                // Done tears the terminal down under the popup.
+                                Post::Done(task) => {
+                                    term = None;
+                                    set_mouse_capture(false);
+                                    app.exit_terminal();
+                                    match client.send(Intent::CompleteTask { task }).await {
+                                        Ok(Response::Ok { .. }) => {
+                                            refresh(&client, &mut app).await;
+                                            app.status = Some(format!("{task} done"));
+                                        }
+                                        Ok(Response::Error { message }) => app.status = Some(message),
+                                        Ok(_) => refresh(&client, &mut app).await,
+                                        Err(e) => app.status = Some(e.to_string()),
                                     }
                                 }
                                 // Resolve the target before detaching, so a jump
                                 // with nowhere to go leaves the popup untouched.
-                                Post::JumpBlocked(name, dir) => {
-                                    let target = app
-                                        .task_for_session(&name)
-                                        .and_then(|task| app.blocked_after(task, dir))
-                                        .and_then(|task| {
-                                            let name = app.session_for(task)?.session_name.clone();
-                                            Some((task, name))
-                                        });
-                                    match target {
-                                        Some((task, session)) => {
+                                Post::JumpBlocked(from, dir) => {
+                                    match app.blocked_after(from, dir) {
+                                        Some(task) => {
                                             term = None;
                                             app.select_task(task);
-                                            open_terminal_popup(&session, terminal, &mut term, &mut app, &redraw_tx);
+                                            open_terminal_popup(task, terminal, &mut term, &mut app, &redraw_tx);
                                             // The old PTY is already gone, so a
                                             // failed attach must fall back to the
                                             // board rather than a popup-less
@@ -231,14 +233,14 @@ async fn run_loop(terminal: &mut Term, base: String) -> anyhow::Result<()> {
                                         None => app.status = Some("no other blocked session".into()),
                                     }
                                 }
-                                Post::Fullscreen(name) => {
+                                Post::Fullscreen(task) => {
                                     // Close the popup and repaint the board once,
                                     // then hand off to the full-screen attach.
                                     term = None;
                                     set_mouse_capture(false);
                                     app.exit_terminal();
                                     terminal.draw(|f| crate::tui::ui::render(f, &app, None))?;
-                                    fullscreen_attach(terminal, &name);
+                                    fullscreen_attach(terminal, task);
                                     refresh(&client, &mut app).await;
                                 }
                             }
@@ -276,34 +278,19 @@ async fn run_loop(terminal: &mut Term, base: String) -> anyhow::Result<()> {
                                         Err(e) => app.status = Some(e.to_string()),
                                     }
                                 }
-                                Action::OpenTerminal(name) => {
-                                    open_terminal_popup(&name, terminal, &mut term, &mut app, &redraw_tx);
-                                }
-                                Action::AttachFullscreen(name) => {
-                                    fullscreen_attach(terminal, &name);
-                                    refresh(&client, &mut app).await;
-                                }
-                                // Opening a session a crash or shutdown killed:
-                                // bring the agent back, then attach the way the
-                                // operator asked. Only attach if the relaunch
-                                // actually succeeded — attaching after a failed
-                                // resume would just fail again, hiding the reason.
-                                Action::ResumeAndOpen { task, fullscreen } => {
-                                    match client.send(crate::model::proto::Intent::ResumeSession { task }).await {
+                                // The daemon makes sure the terminal exists
+                                // (a shell, for a task never handed off) and
+                                // brings the agent's window forward; attach
+                                // only once it has, so a failure shows its
+                                // reason rather than a failed attach.
+                                Action::OpenTerminal { task, fullscreen } => {
+                                    match client.send(Intent::OpenTerminal { task }).await {
                                         Ok(Response::Ok { .. }) => {
-                                            refresh(&client, &mut app).await;
-                                            let name = app
-                                                .session_for(task)
-                                                .map(|s| s.session_name.clone())
-                                                .filter(|n| !n.is_empty());
-                                            if let Some(name) = name {
-                                                app.status = Some(format!("resumed {task}"));
-                                                if fullscreen {
-                                                    fullscreen_attach(terminal, &name);
-                                                    refresh(&client, &mut app).await;
-                                                } else {
-                                                    open_terminal_popup(&name, terminal, &mut term, &mut app, &redraw_tx);
-                                                }
+                                            if fullscreen {
+                                                fullscreen_attach(terminal, task);
+                                                refresh(&client, &mut app).await;
+                                            } else {
+                                                open_terminal_popup(task, terminal, &mut term, &mut app, &redraw_tx);
                                             }
                                         }
                                         Ok(Response::Error { message }) => app.status = Some(message),
@@ -388,11 +375,11 @@ async fn run_loop(terminal: &mut Term, base: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Attach the embedded terminal popup to the named tmux session, sizing the PTY
+/// Attach the embedded terminal popup to `task`'s tmux session, sizing the PTY
 /// to the current viewport. Surfaces attach failures to the status line. Shared
-/// by the `t` key (Action::OpenTerminal) and the open after a resume.
+/// by the `t` key (Action::OpenTerminal), re-handoff, and blocked-card jumps.
 fn open_terminal_popup(
-    name: &str,
+    task: TaskId,
     terminal: &Term,
     term: &mut Option<TermSession>,
     app: &mut App,
@@ -406,7 +393,7 @@ fn open_terminal_popup(
         }
     };
     let (rows, cols) = popup_pty_size(size.width, size.height);
-    match TermSession::attach(name, rows, cols, redraw_tx.clone()) {
+    match TermSession::attach(task, rows, cols, redraw_tx.clone()) {
         Ok(t) => {
             *term = Some(t);
             // Take the wheel and clicks off the outer terminal for as long as
@@ -429,7 +416,7 @@ async fn refresh(client: &Client, app: &mut App) {
 /// Suspend the TUI and attach to a tmux session full-screen (the fallback from
 /// the popup, via `Ctrl+G T`). Clearing `$TMUX` lets `attach` work when the TUI
 /// itself runs inside tmux; on detach we restore the alternate screen.
-fn fullscreen_attach(terminal: &mut Term, name: &str) {
+fn fullscreen_attach(terminal: &mut Term, task: TaskId) {
     let _ = disable_raw_mode();
     // The attached tmux client sets up paste mode and key reporting for itself; hand the terminal
     // back in the state it would have found had the TUI never run.
@@ -442,7 +429,7 @@ fn fullscreen_attach(terminal: &mut Term, name: &str) {
     let _ = std::process::Command::new("tmux")
         .arg("attach")
         .arg("-t")
-        .arg(name)
+        .arg(crate::model::terminal::SessionName::for_task(task).target())
         .env_remove("TMUX")
         .status();
     let _ = enable_raw_mode();

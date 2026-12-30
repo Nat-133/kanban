@@ -28,9 +28,9 @@ raw payloads into `sessions/<task>/hooks/intake/`; the controller ingests each e
 (the atomic move to `processed/` *is* the once-only guarantee), appends to an append-only
 event stream, and derives the phase from the latest event. `Notification` of type
 `permission_prompt` or `idle_prompt` raises "waiting for human"; a `UserPromptSubmit` clears
-it. A `SessionEnd` completes the task only when the human closed the session by hand — any
-unrecognised reason is treated as an interruption, so a future Claude Code release can never
-silently mark work done.
+it. An agent that exits cleanly is recorded as exited; anything else is an interruption or a
+failure. None of them finishes the task: the card stays in `doing` until the human marks it
+done, so no agent — and no future Claude Code release — can ever mark work done.
 
 A `Stop` normally means the same thing — the turn is over, the human's move — except while a
 subagent is still running, when the agent is only yielding until that reports back. Each
@@ -40,11 +40,35 @@ subagent that dies without reporting leaks a marker; the next prompt clears it, 
 Code's own `idle_prompt` still raises the warning meanwhile, so the worst case is a late
 warning rather than a stuck card.
 
-Agents launched detached can die without emitting anything, so a liveness probe reconciles
-sessions whose terminal has vanished and marks them interrupted. Recovery is
-operator-triggered: opening an interrupted session rebuilds its launch command from current
-config and resumes its transcript with `--resume`; opening a live one attaches and leaves it
-alone, so two agents can never land on one task.
+Agents launched detached can die without emitting anything, so the supervisor beats while
+the agent lives, and a liveness sweep marks any session that claims to be running without a
+recent beat as interrupted. Recovery is operator-triggered: handing an interrupted or exited
+task off again rebuilds its launch command from current config and resumes its transcript
+with `--resume`; handing off a live one leaves it alone, so two agents can never land on one
+task.
+
+## One task, one terminal
+
+Every task has a tmux session, `kanban-task-NNNN`, that belongs to the task rather than to
+its agent. The agent runs in its `claude` window; anything else opened there (shells, logs)
+lives alongside it. The name is derived from the task id and never stored. Whether the agent
+is alive comes only from its heartbeat, never from tmux, because the operator's windows keep
+the session up after the agent has gone.
+
+| Event | Terminal |
+|---|---|
+| Hand off (`c`) | session created if missing (a shell in `work/`), agent started in its `claude` window |
+| Open (`t`/`T`) | session created if missing; attaches with the agent's window in front. Never starts or resumes the agent |
+| Re-handoff (`Ctrl+G r`, or `c` on a stopped agent) | the `claude` window's process is replaced in place; other windows survive |
+| Claude exits | its window closes; the session and the card stay where they are |
+| Done (`D`, `Ctrl+G d`) | card moved to `done`, session killed (agent and all) |
+| Archive (`d`) | session killed |
+
+Moving a card to `done` by hand (`L`) is only a move: it leaves the terminal alone. Once a
+card is in `done`, nothing its agent reports moves it back out; handing it off again does.
+A session started before this layout (the whole session is the agent, no `claude` window) is
+recognised by a missing `@kanban-layout` session option, and replaced rather than joined on
+its next re-handoff.
 
 Nothing in the lifecycle depends on an LLM following prose instructions.
 
@@ -154,12 +178,12 @@ calls it to record a worker event and ring the daemon's doorbell.
 
 The TUI is vim-keyed: `h/l` and `j/k` to move, `H/L` and `J/K` to move and reorder cards,
 `enter` to open, `a`/`e`/`d` to add, edit and archive, `c` to hand off to a worker, `t` to
-attach to its terminal, `/` to search, `?` for help.
+open its terminal, `D` to mark it done, `/` to search, `?` for help.
 
 Inside the terminal popup, `Ctrl+G` prefixes the popup's own commands: `q` closes it, `T`
-re-attaches full-screen, and `r` re-hands the task off — the terminal is killed and the agent
-relaunched with regenerated hooks, handoff and allowlist, `--resume`d onto the same
-conversation. That is the only way a change to what a session is given reaches a running
+re-attaches full-screen, `d` marks the task done, and `r` re-hands the task off — the agent's
+window is respawned with regenerated hooks, handoff and allowlist, `--resume`d onto the same
+conversation, and the rest of the terminal is left alone. That is the only way a change to what a session is given reaches a running
 agent, since Claude reads `--settings` once at launch. `n` and `p` move the popup to the
 next and previous card blocked on a human, so a round of replies needs no trip back to the
 board.

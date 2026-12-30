@@ -3,61 +3,9 @@ use crate::model::{
     ApiVersion, Metadata, Task, TaskId, WorkerConfig, WorkerSession, WorkerSessionKind,
     WorkerSessionSpec,
 };
+use crate::controller::tmux::{start_agent, Multiplexer};
+use crate::model::terminal::WindowTarget;
 use std::path::{Path, PathBuf};
-
-/// Launches a prepared worker session in a terminal/multiplexer.
-pub trait Launcher {
-    /// `session_name` is the resolved terminal session name (e.g. the tmux session).
-    fn launch(&self, session: &WorkerSession, session_name: &str) -> anyhow::Result<()>;
-    /// Best-effort teardown of a running session. Tearing down a session that is
-    /// already gone is not an error.
-    fn kill(&self, session_name: &str);
-    /// Whether the named terminal session is currently running. The controller
-    /// never owns the worker process, so this probe is the only way to tell a
-    /// live agent from one the machine killed underneath us.
-    fn is_alive(&self, session_name: &str) -> bool;
-}
-
-/// Real launcher: starts a detached tmux session running the worker command.
-pub struct TmuxLauncher;
-
-impl Launcher for TmuxLauncher {
-    fn launch(&self, session: &WorkerSession, session_name: &str) -> anyhow::Result<()> {
-        let mut cmd = std::process::Command::new("tmux");
-        cmd.arg("new-session").arg("-d").arg("-s").arg(session_name);
-        if let Some(workdir) = &session.spec.workdir {
-            cmd.arg("-c").arg(workdir);
-        }
-        cmd.args(&session.spec.command);
-        let status = cmd.status()?;
-        if !status.success() {
-            anyhow::bail!("tmux new-session failed with status {status}");
-        }
-        Ok(())
-    }
-
-    fn kill(&self, session_name: &str) {
-        let _ = std::process::Command::new("tmux")
-            .arg("kill-session")
-            .arg("-t")
-            .arg(session_name)
-            .status();
-    }
-
-    fn is_alive(&self, session_name: &str) -> bool {
-        // `has-session` exits non-zero for an unknown session. A tmux that fails
-        // to run at all (not installed, no server) also lands here as "not
-        // alive", which is the truthful answer: nothing is running.
-        std::process::Command::new("tmux")
-            .arg("has-session")
-            .arg("-t")
-            .arg(format!("={session_name}")) // exact match, not a prefix
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-}
 
 /// Claude Code's global config, where it records which folders are trusted.
 #[cfg(not(test))]
@@ -308,7 +256,6 @@ pub fn prepare_session(
             workspace: sdir,
             workdir: Some(workdir),
             command,
-            session_name: Some(substitute(&worker.terminal.session_name, &id.to_string(), task.spec.repo.as_deref())),
         },
         status: Default::default(),
     })
@@ -349,15 +296,14 @@ pub fn initial_prompt(work: &Path) -> String {
 /// drop the session id every later resume needs. Callers go through
 /// `apply::ensure_session`, which picks this path only when there is nothing to
 /// revive.
-pub fn handoff(root: &Path, task_id: TaskId, worker_name: &str, launcher: &dyn Launcher) -> anyhow::Result<()> {
+pub fn handoff(root: &Path, task_id: TaskId, worker_name: &str, mux: &dyn Multiplexer) -> anyhow::Result<()> {
     let cfg = store::load_config(root)?;
     let worker = cfg.workers.get(worker_name)
         .ok_or_else(|| anyhow::anyhow!("unknown worker: {worker_name}"))?;
     let mut task = store::load_task(root, task_id)?;
     let context = cfg.context_for(task.spec.profile.as_deref());
     let session = prepare_session(root, &task, worker_name, worker, &cfg.agents.base_dirs, &context)?;
-    let session_name = substitute(&worker.terminal.session_name, &task_id.to_string(), task.spec.repo.as_deref());
-    launcher.launch(&session, &session_name)?;
+    launch(mux, &session)?;
     // Beat on the agent's behalf: the supervisor beats as its first act, but the
     // launch is asynchronous, and a session with no beat at all reads as dead.
     store::write_heartbeat(root, task_id, time::OffsetDateTime::now_utc())?;
@@ -365,6 +311,12 @@ pub fn handoff(root: &Path, task_id: TaskId, worker_name: &str, launcher: &dyn L
     task.status.worker_session_ref = Some(session.metadata.name.clone());
     store::save_task(root, &task)?;
     Ok(())
+}
+
+/// Start a prepared session's agent in its task's terminal.
+pub fn launch(mux: &dyn Multiplexer, session: &WorkerSession) -> anyhow::Result<()> {
+    let cwd = session.spec.workdir.as_deref().unwrap_or(&session.spec.workspace);
+    start_agent(mux, &WindowTarget::agent(session.spec.task_ref), cwd, session.spec.command.clone())
 }
 
 /// The branch a task owns, a pure function of its id and title.
@@ -1039,19 +991,6 @@ mod tests {
             "cwd must be the sandbox, not the repo");
     }
 
-    #[derive(Default)]
-    struct FakeLauncher {
-        launched: std::sync::Mutex<Vec<(crate::model::WorkerSession, String)>>,
-    }
-    impl super::Launcher for FakeLauncher {
-        fn launch(&self, session: &crate::model::WorkerSession, session_name: &str) -> anyhow::Result<()> {
-            self.launched.lock().unwrap().push((session.clone(), session_name.to_string()));
-            Ok(())
-        }
-        fn kill(&self, _session_name: &str) {}
-        fn is_alive(&self, _session_name: &str) -> bool { true }
-    }
-
     #[test]
     fn handoff_writes_session_and_sets_task_ref() {
         use crate::controller::store;
@@ -1062,15 +1001,15 @@ mod tests {
         crate::controller::apply::apply(&root, crate::model::proto::Intent::CreateTask {
             text: "A".into(), column: "todo".parse().unwrap() }).unwrap();
 
-        let fake = FakeLauncher::default();
+        let fake = crate::controller::tmux::fake::FakeMux::default();
         handoff(&root, TaskId::new(1), "claude", &fake).unwrap();
 
         assert!(root.join("sessions/task-0001/session.yaml").exists());
         let task = store::load_task(&root, TaskId::new(1)).unwrap();
         assert_eq!(task.status.worker_session_ref.as_deref(), Some("task-0001-claude"));
-        let launched = fake.launched.lock().unwrap();
-        assert_eq!(launched.len(), 1);
-        assert_eq!(launched[0].1, "kanban-task-0001"); // resolved tmux session name
+        assert_eq!(fake.runs().len(), 1);
+        // The agent runs in its own window of the task's session.
+        assert_eq!(fake.windows("kanban-task-0001").unwrap(), ["shell", "claude"]);
     }
 
     #[test]
@@ -1082,31 +1021,9 @@ mod tests {
         store::init_workspace(&root).unwrap();
         crate::controller::apply::apply(&root, crate::model::proto::Intent::CreateTask {
             text: "A".into(), column: "todo".parse().unwrap() }).unwrap();
-        let fake = FakeLauncher::default();
+        let fake = crate::controller::tmux::fake::FakeMux::default();
         assert!(handoff(&root, TaskId::new(1), "nope", &fake).is_err());
     }
-
-    #[test]
-    fn fake_launcher_records_launch() {
-        use crate::model::*;
-        let session = WorkerSession {
-            api_version: ApiVersion::V1Alpha1, kind: WorkerSessionKind::WorkerSession,
-            metadata: Metadata { name: "task-0001-claude".into(), creation_timestamp: None, labels: Default::default() },
-            spec: WorkerSessionSpec {
-                task_ref: TaskId::new(1), worker: "claude".into(),
-                workspace: "/tmp/x".into(), workdir: None,
-                command: vec!["sleep".into(), "1".into()],
-                session_name: None,
-            },
-            status: Default::default(),
-        };
-        let fake = FakeLauncher::default();
-        fake.launch(&session, "kanban-task-0001").unwrap();
-        let launched = fake.launched.lock().unwrap();
-        assert_eq!(launched.len(), 1);
-        assert_eq!(launched[0].1, "kanban-task-0001");
-    }
-
 
     fn sample_task(id: crate::model::TaskId, title: &str) -> crate::model::Task {
         use crate::model::*;

@@ -13,13 +13,16 @@ use tokio::sync::mpsc::UnboundedSender;
 use tui_term::vt100::Parser;
 use tui_term::widget::PseudoTerminal;
 
+use crate::model::terminal::SessionName;
+use crate::model::TaskId;
+
 /// A command running inside a pseudo-terminal whose output is parsed into a
 /// shared `vt100` screen. A background thread drains the PTY into the parser so
 /// the render loop can snapshot the screen each frame.
 pub struct TermSession {
-    /// The tmux session name, used by the full-screen fallback. Empty for
-    /// sessions spawned directly via [`TermSession::spawn`].
-    name: String,
+    /// The task whose terminal this is attached to. `None` for sessions spawned
+    /// directly via [`TermSession::spawn`].
+    task: Option<TaskId>,
     parser: Arc<RwLock<Parser>>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
@@ -30,7 +33,7 @@ pub struct TermSession {
 }
 
 impl TermSession {
-    /// Attach to the tmux session `name` inside a PTY. `$TMUX` is removed so
+    /// Attach to `task`'s tmux session inside a PTY. `$TMUX` is removed so
     /// the attach works even when the kanban TUI itself runs inside tmux.
     ///
     /// `$TERM` is set to [`POPUP_TERM`] instead of being inherited. The
@@ -40,17 +43,17 @@ impl TermSession {
     /// using left/right margins (DECSLRM), which `vt100` ignores. The scroll
     /// then hits full rows and drags the neighbouring pane along.
     pub fn attach(
-        name: &str,
+        task: TaskId,
         rows: u16,
         cols: u16,
         redraw: UnboundedSender<()>,
     ) -> anyhow::Result<Self> {
-        let argv = tmux_attach_argv(name);
+        let argv = tmux_attach_argv(&SessionName::for_task(task));
         let mut cmd = CommandBuilder::new(&argv[0]);
         cmd.args(&argv[1..]);
         cmd.env_remove("TMUX");
         cmd.env("TERM", POPUP_TERM);
-        Self::build(cmd, name, rows, cols, redraw)
+        Self::build(cmd, Some(task), rows, cols, redraw)
     }
 
     /// Spawn an arbitrary command in a fresh PTY. Primarily for tests; real use
@@ -61,12 +64,12 @@ impl TermSession {
         cols: u16,
         redraw: UnboundedSender<()>,
     ) -> anyhow::Result<Self> {
-        Self::build(cmd, "", rows, cols, redraw)
+        Self::build(cmd, None, rows, cols, redraw)
     }
 
     fn build(
         cmd: CommandBuilder,
-        name: &str,
+        task: Option<TaskId>,
         rows: u16,
         cols: u16,
         redraw: UnboundedSender<()>,
@@ -103,7 +106,7 @@ impl TermSession {
         });
 
         Ok(Self {
-            name: name.to_string(),
+            task,
             parser,
             writer,
             child,
@@ -118,9 +121,9 @@ impl TermSession {
         &self.parser
     }
 
-    /// The tmux session name (empty if spawned directly).
-    pub fn name(&self) -> &str {
-        &self.name
+    /// The task this terminal belongs to (`None` if spawned directly).
+    pub fn task(&self) -> Option<TaskId> {
+        self.task
     }
 
     /// Write bytes (typically encoded keystrokes) to the PTY.
@@ -200,6 +203,8 @@ pub enum TermAction {
     /// Hand the task off again into the same conversation (fresh hooks and
     /// handoff, `--resume`d transcript), then re-attach.
     Rehandoff,
+    /// Mark the task done: its card goes to `done` and its terminal is torn down.
+    Done,
     /// Re-attach the popup to the next (`+1`) or previous (`-1`) session that is
     /// blocked on a human.
     JumpBlocked(isize),
@@ -325,6 +330,7 @@ pub fn handle_prefixed_key(armed: bool, key: KeyEvent) -> (bool, TermAction) {
             KeyCode::Char('q') | KeyCode::Esc => (false, TermAction::Close),
             KeyCode::Char('T') => (false, TermAction::Fullscreen),
             KeyCode::Char('r') => (false, TermAction::Rehandoff),
+            KeyCode::Char('d') => (false, TermAction::Done),
             KeyCode::Char('n') => (false, TermAction::JumpBlocked(1)),
             KeyCode::Char('p') => (false, TermAction::JumpBlocked(-1)),
             // Unrecognised command: disarm and swallow.
@@ -488,13 +494,13 @@ pub fn encode_paste(text: &str) -> Vec<u8> {
 /// lines instead of using DECSLRM.
 pub const POPUP_TERM: &str = "xterm-256color";
 
-/// The argv for attaching to a tmux session by name from the popup.
+/// The argv for attaching to a task's tmux session from the popup.
 ///
 /// `-T RGB` tells this client the terminal takes 24-bit colour, which
 /// `vt100` renders but [`POPUP_TERM`]'s terminfo doesn't advertise. Without
 /// it tmux would reduce colours to the 256-colour palette.
-pub fn tmux_attach_argv(session: &str) -> Vec<String> {
-    ["tmux", "-T", "RGB", "attach", "-t", session]
+pub fn tmux_attach_argv(session: &SessionName) -> Vec<String> {
+    ["tmux", "-T", "RGB", "attach", "-t", &session.target()]
         .map(String::from)
         .to_vec()
 }
@@ -622,6 +628,11 @@ mod tests {
     }
 
     #[test]
+    fn prefixed_d_marks_the_task_done() {
+        assert_eq!(handle_prefixed_key(true, key('d')), (false, TermAction::Done));
+    }
+
+    #[test]
     fn prefixed_n_and_p_jump_between_blocked_sessions() {
         assert_eq!(handle_prefixed_key(true, key('n')), (false, TermAction::JumpBlocked(1)));
         assert_eq!(handle_prefixed_key(true, key('p')), (false, TermAction::JumpBlocked(-1)));
@@ -675,8 +686,8 @@ mod tests {
     #[test]
     fn tmux_attach_argv_targets_named_session() {
         assert_eq!(
-            tmux_attach_argv("kanban-task-0001"),
-            vec!["tmux", "-T", "RGB", "attach", "-t", "kanban-task-0001"]
+            tmux_attach_argv(&SessionName::for_task(TaskId::new(1))),
+            vec!["tmux", "-T", "RGB", "attach", "-t", "=kanban-task-0001"]
         );
     }
 

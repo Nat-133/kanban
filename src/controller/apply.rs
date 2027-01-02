@@ -254,6 +254,15 @@ fn continue_transcript(command: &mut Vec<String>, session_id: String) {
     }
 }
 
+/// Whether `--resume` of the recorded session can work. A recorded transcript
+/// path that no longer exists means Claude would exit with "No conversation
+/// found"; with no path recorded (sessions from older builds) there is nothing to
+/// check, so the id is trusted.
+fn has_resumable_transcript(status: &crate::model::WorkerSessionStatus) -> bool {
+    status.session_id.is_some()
+        && status.transcript_path.as_deref().is_none_or(|tp| Path::new(tp).is_file())
+}
+
 /// Drive a task towards "has a running agent", whatever state it starts in:
 /// hand off when it has no session, rebuild and relaunch when its agent is
 /// gone, and leave a live agent strictly alone.
@@ -384,6 +393,13 @@ fn relaunch(
     // with an empty status, and losing the session id would silently downgrade
     // the relaunch into a from-scratch handoff.
     session.status = old.status.clone();
+    if session.status.session_id.is_some() && !has_resumable_transcript(&session.status) {
+        tracing::warn!(task = %task_id, session_id = ?session.status.session_id,
+            transcript_path = ?session.status.transcript_path,
+            "recorded session has no transcript; starting the agent fresh instead of resuming");
+        session.status.session_id = None;
+        session.status.transcript_path = None;
+    }
     let resumed = session.status.session_id.clone();
     if let Some(sid) = resumed.clone() {
         continue_transcript(&mut session.spec.command, sid);
@@ -1283,6 +1299,43 @@ mod tests {
 
         let cmds = mux.runs();
         assert!(!cmds[0].contains(&"--resume".to_string()));
+    }
+
+    #[test]
+    fn relaunch_whose_transcript_is_gone_starts_fresh_instead_of_resuming() {
+        // `--resume` of a session with no transcript makes Claude exit at once
+        // ("No conversation found"), so the agent would never come back.
+        let d = setup(); let r = root(&d);
+        let id = interrupted_task(&r);
+        let mut session = store::load_session(&r, id).unwrap().unwrap();
+        session.status.transcript_path = Some(d.path().join("missing.jsonl").display().to_string());
+        store::save_session(&r, &session).unwrap();
+        let mux = FakeMux::default();
+
+        converge(&r, id, None, &mux, false).unwrap();
+
+        let cmds = mux.runs();
+        assert!(!cmds[0].contains(&"--resume".to_string()), "cmd={:?}", cmds[0]);
+        assert!(has_handoff_prompt(&cmds[0]), "a fresh start must still be handed its handoff");
+        assert_eq!(store::load_session(&r, id).unwrap().unwrap().status.session_id, None);
+    }
+
+    #[test]
+    fn relaunch_resumes_a_session_whose_transcript_exists() {
+        let d = setup(); let r = root(&d);
+        let id = interrupted_task(&r);
+        let tp = d.path().join("abc-123.jsonl");
+        std::fs::write(&tp, "{}\n").unwrap();
+        crate::controller::events::record_hook(&r, id, "session-end",
+            &format!("{{\"session_id\":\"abc-123\",\"transcript_path\":\"{}\"}}", tp.display())).unwrap();
+        store::set_state_for_test(&r, id, WorkerEventKind::Interrupted);
+        let mux = FakeMux::default();
+
+        converge(&r, id, None, &mux, false).unwrap();
+
+        let cmds = mux.runs();
+        let at = cmds[0].iter().position(|a| a == "--resume").expect("resume flag");
+        assert_eq!(cmds[0][at + 1], "abc-123");
     }
 
     #[test]

@@ -409,6 +409,11 @@ pub struct WorkerSessionStatus {
     pub transcript_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Where Claude keeps the transcript for `session_id`, as its hooks report
+    /// it. Relaunch checks it exists before resuming: a `--resume` of a session
+    /// that has no transcript makes Claude exit at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
 }
 
 /// Unlike other resources, the envelope fields (`apiVersion`/`kind`/`metadata`)

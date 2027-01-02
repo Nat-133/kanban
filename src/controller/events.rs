@@ -101,10 +101,26 @@ fn capture_session_metadata(
 ) -> anyhow::Result<()> {
     let Some(mut session) = store::load_session(root, id)? else { return Ok(()); };
     let mut changed = false;
+    let transcript_path = payload.get("transcript_path").and_then(|v| v.as_str());
     if let Some(sid) = payload.get("session_id").and_then(|v| v.as_str()) {
-        if session.status.session_id.as_deref() != Some(sid) {
-            session.status.session_id = Some(sid.to_string());
-            changed = true;
+        // Only a session with a transcript can be resumed. Claude reports a
+        // brand-new, empty session when it exits before loading the one it was
+        // asked to resume (e.g. Esc at an --add-dir trust prompt); adopting that
+        // id would make every later relaunch fail with "No conversation found".
+        let resumable = transcript_path.is_none_or(|tp| Path::new(tp).is_file());
+        if !resumable {
+            tracing::warn!(session_id = %sid, transcript_path = ?transcript_path,
+                "hook reported a session with no transcript; keeping the recorded session id");
+        } else {
+            if session.status.session_id.as_deref() != Some(sid) {
+                session.status.session_id = Some(sid.to_string());
+                changed = true;
+            }
+            let tp = transcript_path.map(str::to_string);
+            if tp.is_some() && session.status.transcript_path != tp {
+                session.status.transcript_path = tp;
+                changed = true;
+            }
         }
     }
     if event == "session-end" {
@@ -423,6 +439,28 @@ mod tests {
         record_hook(&root, id, "session-end", "{\"session_id\":\"abc-123\"}").unwrap();
         let s = store::load_session(&root, id).unwrap().unwrap();
         assert_eq!(s.status.session_id.as_deref(), Some("abc-123"));
+    }
+
+    #[test]
+    fn a_hook_for_a_session_with_no_transcript_keeps_the_recorded_id() {
+        // Esc at an --add-dir trust prompt: Claude exits before loading the
+        // resumed conversation and reports a fresh session that never wrote a
+        // transcript. That id must not replace the real one.
+        let (d, root, id) = workspace_with_session();
+        let real = d.path().join("abc-123.jsonl");
+        std::fs::write(&real, "{}\n").unwrap();
+        record_hook(&root, id, "session-end",
+            &format!("{{\"session_id\":\"abc-123\",\"transcript_path\":\"{}\"}}", real.display())).unwrap();
+
+        let ghost = d.path().join("def-456.jsonl");
+        record_hook(&root, id, "session-end",
+            &format!("{{\"session_id\":\"def-456\",\"transcript_path\":\"{}\"}}", ghost.display())).unwrap();
+
+        let s = store::load_session(&root, id).unwrap().unwrap();
+        assert_eq!(s.status.session_id.as_deref(), Some("abc-123"));
+        assert_eq!(s.status.transcript_path.as_deref(), Some(real.to_str().unwrap()));
+        assert_eq!(std::fs::read_to_string(store::session_dir(&root, id).join("transcript.jsonl")).unwrap(), "{}\n",
+            "the preserved transcript copy must survive too");
     }
 
     #[test]

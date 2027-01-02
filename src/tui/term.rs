@@ -10,7 +10,7 @@ use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 use tokio::sync::mpsc::UnboundedSender;
-use tui_term::vt100::Parser;
+use tui_term::vt100::{Callbacks, Parser, Screen};
 use tui_term::widget::PseudoTerminal;
 
 use crate::model::terminal::SessionName;
@@ -23,7 +23,7 @@ pub struct TermSession {
     /// The task whose terminal this is attached to. `None` for sessions spawned
     /// directly via [`TermSession::spawn`].
     task: Option<TaskId>,
-    parser: Arc<RwLock<Parser>>,
+    parser: Arc<RwLock<Parser<Clipboard>>>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     master: Box<dyn portable_pty::MasterPty + Send>,
@@ -86,7 +86,12 @@ impl TermSession {
 
         let mut reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
-        let parser = Arc::new(RwLock::new(Parser::new(rows, cols, 0)));
+        let parser = Arc::new(RwLock::new(Parser::new_with_callbacks(
+            rows,
+            cols,
+            0,
+            Clipboard::default(),
+        )));
 
         let sink = Arc::clone(&parser);
         std::thread::spawn(move || {
@@ -117,8 +122,15 @@ impl TermSession {
     }
 
     /// The shared parser, for rendering the screen each frame.
-    pub fn parser(&self) -> &Arc<RwLock<Parser>> {
+    pub fn parser(&self) -> &Arc<RwLock<Parser<Clipboard>>> {
         &self.parser
+    }
+
+    /// Take the clipboard copies the inner session has asked for since the
+    /// last call, each already encoded as an OSC 52 sequence for the outer
+    /// terminal. See [`Clipboard`].
+    pub fn take_clipboard(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.parser.write().unwrap().callbacks_mut().pending)
     }
 
     /// The task this terminal belongs to (`None` if spawned directly).
@@ -165,6 +177,42 @@ impl Drop for TermSession {
         // Killing the attach client detaches it; the tmux session persists.
         let _ = self.child.kill();
     }
+}
+
+/// Collects the clipboard copies (OSC 52) that the inner tmux client sends.
+///
+/// tmux (with `set-clipboard on`) sends a copy to its client terminal as
+/// OSC 52. Here that terminal is our `vt100` parser, which has no clipboard,
+/// so the copy would be lost. The copies are queued instead, and the run loop
+/// writes them to the outer terminal between frames (see
+/// [`TermSession::take_clipboard`]), which puts them on the system clipboard.
+/// They are not written from the PTY reader thread, because the bytes could
+/// land in the middle of a frame being drawn.
+///
+/// Reading the clipboard (`OSC 52 ; ? `) is not forwarded: the popup would have
+/// to route the reply back to the right client, and tmux doesn't need it.
+#[derive(Debug, Default)]
+pub struct Clipboard {
+    pending: Vec<Vec<u8>>,
+}
+
+impl Callbacks for Clipboard {
+    fn copy_to_clipboard(&mut self, _: &mut Screen, ty: &[u8], data: &[u8]) {
+        self.pending.push(encode_osc52(ty, data));
+    }
+}
+
+/// The OSC 52 sequence that sets clipboard `ty` to `data` (already base64, as
+/// `vt100` passes it). An empty selector means the clipboard (`c`) to xterm
+/// and tmux; it is spelled out for terminals that don't treat it that way.
+pub fn encode_osc52(ty: &[u8], data: &[u8]) -> Vec<u8> {
+    let ty: &[u8] = if ty.is_empty() { b"c" } else { ty };
+    let mut bytes = b"\x1b]52;".to_vec();
+    bytes.extend_from_slice(ty);
+    bytes.push(b';');
+    bytes.extend_from_slice(data);
+    bytes.push(b'\x07');
+    bytes
 }
 
 /// A `Rect` sized to `pct_x`% of `area`'s width and `pct_y`% of its height,
@@ -895,6 +943,39 @@ mod tests {
         assert!(
             eventually(|| !session.is_alive()),
             "is_alive should report false once the command has exited"
+        );
+    }
+
+    #[test]
+    fn osc52_uses_the_clipboard_for_an_empty_selector() {
+        assert_eq!(encode_osc52(b"", b"aGk="), b"\x1b]52;c;aGk=\x07".to_vec());
+        assert_eq!(encode_osc52(b"p", b"aGk="), b"\x1b]52;p;aGk=\x07".to_vec());
+    }
+
+    #[test]
+    fn inner_clipboard_copies_are_queued_for_the_outer_terminal() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        // OSC 52 as tmux sends it (ST-terminated), then as xterm apps send it
+        // (BEL-terminated, no selector), around ordinary output.
+        let session = TermSession::spawn(
+            sh(r"printf 'a\033]52;c;aGk=\033\\b\033]52;;eW8=\007done'"),
+            24,
+            80,
+            tx,
+        )
+        .unwrap();
+        assert!(eventually(|| session.screen_text().contains("done")));
+        assert_eq!(
+            session.take_clipboard(),
+            vec![
+                b"\x1b]52;c;aGk=\x07".to_vec(),
+                b"\x1b]52;c;eW8=\x07".to_vec()
+            ]
+        );
+        assert!(session.take_clipboard().is_empty(), "copies are taken once");
+        assert!(
+            session.screen_text().contains("abdone"),
+            "OSC 52 must not render"
         );
     }
 

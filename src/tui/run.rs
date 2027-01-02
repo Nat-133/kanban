@@ -21,7 +21,7 @@ use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
-use std::io::Stdout;
+use std::io::{Stdout, Write};
 use std::time::Duration;
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
@@ -127,6 +127,19 @@ async fn run_loop(terminal: &mut Term, base: String) -> anyhow::Result<()> {
             let guard = term.as_ref().map(|t| t.parser().read().unwrap());
             let screen = guard.as_deref().map(|p| p.screen());
             terminal.draw(|f| crate::tui::ui::render(f, &app, screen))?;
+        }
+
+        // Pass clipboard copies from the inner session (tmux's OSC 52) on to
+        // the outer terminal, between frames so they don't split a draw.
+        if let Some(t) = term.as_ref() {
+            let copies = t.take_clipboard();
+            if !copies.is_empty() {
+                let out = terminal.backend_mut();
+                for seq in copies {
+                    out.write_all(&seq)?;
+                }
+                out.flush()?;
+            }
         }
 
         // Animate the spinner only while a worker is working; otherwise this arm

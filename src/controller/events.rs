@@ -140,7 +140,7 @@ pub fn session_phase(root: &Path, id: TaskId) -> anyhow::Result<AgentPhase> {
 /// where it is. None = leave the card where it is.
 fn phase_column(phase: AgentPhase) -> Option<&'static str> {
     match phase {
-        AgentPhase::Working | AgentPhase::WaitingHuman | AgentPhase::Idle | AgentPhase::Failed | AgentPhase::Interrupted => Some(DOING),
+        AgentPhase::Working | AgentPhase::Background | AgentPhase::WaitingHuman | AgentPhase::Idle | AgentPhase::Failed | AgentPhase::Interrupted => Some(DOING),
         AgentPhase::Exited | AgentPhase::Pending => None,
     }
 }
@@ -430,6 +430,14 @@ mod tests {
         let (_d, root, id) = workspace_with_task();
         store::set_state_for_test(&root, id, WorkerEventKind::Working);
         assert!(reconcile_all(&root).unwrap());
+        assert_eq!(column_of(&root, id).as_deref(), Some("doing"));
+    }
+
+    #[test]
+    fn a_background_task_keeps_the_card_in_doing() {
+        let (_d, root, id) = workspace_with_task();
+        store::set_state_for_test(&root, id, WorkerEventKind::Background);
+        assert!(ingest_session(&root, id).unwrap());
         assert_eq!(column_of(&root, id).as_deref(), Some("doing"));
     }
 }

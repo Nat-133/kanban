@@ -9,12 +9,21 @@ use ratatui::Frame;
 use crate::model::{AgentPhase, TaskId};
 use crate::tui::app::{App, Mode};
 
-/// `Working` spinner frames — one entry per render tick. A braille "comet": one
+/// `Working` spinner frames (Claude itself is working) — one entry per render
+/// tick. A dot that breathes: small, swelling, full, shrinking, lingering at the
+/// two ends. Same 16-frame loop as `COMET`, so both cycle at the same rate.
+const BREATHING: [char; 16] = [
+    '·', '·', '·', '·', '·', '·', '•', '•',
+    '●', '●', '●', '●', '●', '●', '•', '•',
+];
+
+/// `Background` spinner frames (Claude's turn is over, a background shell task
+/// still runs) — one entry per render tick. A braille "comet": one
 /// dot at the start, a tail that grows behind the rotating head to four dots,
 /// then unwinds back to one. Baked from a 1-revolution / tail-4 envelope with
 /// eased timing (slow at the ends, fast through the middle, via repeated frames),
 /// so rendering is a plain table index — no per-frame math.
-const SPINNER: [char; 16] = [
+const COMET: [char; 16] = [
     '⠁', '⠁', '⠁', '⠉', '⠉', '⠙', '⠙', '⠹',
     '⢹', '⣰', '⣰', '⣄', '⣄', '⠆', '⠆', '⠆',
 ];
@@ -22,8 +31,12 @@ const SPINNER: [char; 16] = [
 /// Shown when a worker needs a human: idle, waiting on a permission prompt, or failed.
 const WARNING: char = '\u{f071}'; // nf-fa-warning
 
-fn spinner_frame(tick: u64) -> char {
-    SPINNER[(tick % SPINNER.len() as u64) as usize]
+fn breathing_frame(tick: u64) -> char {
+    BREATHING[(tick % BREATHING.len() as u64) as usize]
+}
+
+fn comet_frame(tick: u64) -> char {
+    COMET[(tick % COMET.len() as u64) as usize]
 }
 
 /// Render the full board: one bordered column per board column, a footer key
@@ -76,14 +89,18 @@ pub fn render(f: &mut Frame, app: &App, term_screen: Option<&tui_term::vt100::Sc
                         title = format!("{title} [J]");
                     }
                     let selected = selected_col && app.selected_row() == row;
-                    // Leading status icon: spinner while working, warning when it
-                    // needs a human, nothing otherwise. A fixed two-cell prefix
+                    // Leading status icon: a breathing dot while Claude works, a
+                    // braille comet while only a background shell task runs, a
+                    // warning when it needs a human, nothing otherwise. A fixed two-cell prefix
                     // keeps titles aligned across all cards. The warning is red,
                     // but on the highlighted card REVERSED would turn that red
                     // into a red background, so drop the colour when selected.
                     let icon = match app.session_for(*task).map(|s| s.phase) {
                         Some(AgentPhase::Working) => {
-                            Span::raw(format!("{} ", spinner_frame(app.spinner_tick())))
+                            Span::raw(format!("{} ", breathing_frame(app.spinner_tick())))
+                        }
+                        Some(AgentPhase::Background) => {
+                            Span::raw(format!("{} ", comet_frame(app.spinner_tick())))
                         }
                         Some(AgentPhase::Idle | AgentPhase::WaitingHuman | AgentPhase::Failed | AgentPhase::Interrupted) => {
                             let icon_style = if selected {
@@ -434,11 +451,26 @@ mod tests {
     }
 
     #[test]
-    fn spinner_frame_indexes_table_and_wraps() {
-        assert_eq!(spinner_frame(0), '⠁');
-        assert_eq!(spinner_frame(7), '⠹');
-        assert_eq!(spinner_frame(8), '⢹');
-        assert_eq!(spinner_frame(16), spinner_frame(0)); // wraps
+    fn spinner_frames_index_their_tables_and_wrap() {
+        assert_eq!(comet_frame(0), '⠁');
+        assert_eq!(comet_frame(7), '⠹');
+        assert_eq!(comet_frame(8), '⢹');
+        assert_eq!(comet_frame(16), comet_frame(0)); // wraps
+        assert_eq!(breathing_frame(0), '·');
+        assert_eq!(breathing_frame(8), '●');
+        assert_eq!(breathing_frame(16), breathing_frame(0)); // wraps
+    }
+
+    #[test]
+    fn both_spinners_share_one_loop_length() {
+        // One full breath takes exactly as long as one comet revolution.
+        assert_eq!(BREATHING.len(), COMET.len());
+    }
+
+    /// The card's leading icon cell, as rendered before the title.
+    fn icon_before_title(text: &str) -> Option<char> {
+        let at = text.find(" Buy milk")?;
+        text[..at].chars().last()
     }
 
     fn render_with_phase(phase: crate::model::AgentPhase) -> String {
@@ -468,15 +500,24 @@ mod tests {
         // attention as an idle prompt, and definitely not a spinner.
         let text = render_with_phase(crate::model::AgentPhase::Interrupted);
         assert!(text.contains(WARNING), "interrupted must warn");
-        assert!(!text.contains(spinner_frame(0)), "interrupted must not spin");
+        assert!(!text.contains(comet_frame(0)), "interrupted must not spin");
     }
 
     #[test]
-    fn renders_spinner_for_working() {
+    fn renders_breathing_spinner_for_working() {
         let text = render_with_phase(crate::model::AgentPhase::Working);
         assert!(text.contains("Buy milk"));
-        assert!(text.contains(spinner_frame(0)), "working should show a spinner frame");
+        assert_eq!(icon_before_title(&text), Some(breathing_frame(0)), "working breathes");
+        assert!(!text.contains(comet_frame(0)), "working must not show the comet");
         assert!(!text.contains(WARNING), "working must not show the warning icon");
+    }
+
+    #[test]
+    fn renders_comet_spinner_for_background() {
+        let text = render_with_phase(crate::model::AgentPhase::Background);
+        assert!(text.contains("Buy milk"));
+        assert_eq!(icon_before_title(&text), Some(comet_frame(0)), "background shows the comet");
+        assert!(!text.contains(WARNING), "background must not show the warning icon");
     }
 
     #[test]
@@ -484,7 +525,8 @@ mod tests {
         let text = render_with_phase(crate::model::AgentPhase::Exited);
         assert!(text.contains("Buy milk"));
         assert!(!text.contains(WARNING), "done must not warn");
-        assert!(!text.contains(spinner_frame(8)), "done must not spin"); // ⢹ is spinner-only
+        assert!(!text.contains(comet_frame(8)), "done must not spin"); // ⢹ is spinner-only
+        assert_eq!(icon_before_title(&text), Some(' '), "done has no icon");
     }
 
     #[test]

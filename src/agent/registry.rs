@@ -14,7 +14,12 @@ use std::path::{Path, PathBuf};
 /// Claude Code's own view of what a session is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
+    /// Claude's turn is in progress.
     Busy,
+    /// Claude's turn is over, but a shell task it started in the background
+    /// (`run_in_background`: a dev server, a long build) is still running.
+    /// Observed on Claude Code 2.1.337: the status stays `shell` for the task's
+    /// whole lifetime and flips back to `busy` when its exit wakes Claude.
     Shell,
     Idle,
     Waiting,
@@ -30,7 +35,8 @@ impl Status {
     pub fn event_kind(self) -> crate::model::WorkerEventKind {
         use crate::model::{Notification, WorkerEventKind};
         match self {
-            Status::Busy | Status::Shell => WorkerEventKind::Working,
+            Status::Busy => WorkerEventKind::Working,
+            Status::Shell => WorkerEventKind::Background,
             Status::Idle => WorkerEventKind::HumanInputRequired(Notification::IdlePrompt),
             Status::Waiting => WorkerEventKind::HumanInputRequired(Notification::PermissionPrompt),
         }
@@ -170,9 +176,9 @@ mod tests {
     fn status_maps_to_the_phase_the_board_shows() {
         use crate::model::{Notification as N, WorkerEventKind as K};
         assert_eq!(Status::Busy.event_kind(), K::Working);
-        // Shell mode is the human running a command in the pane. The agent is
-        // not waiting on them, so it must not raise the warning icon.
-        assert_eq!(Status::Shell.event_kind(), K::Working);
+        // A background shell task is still work in progress: its own spinner,
+        // never the warning icon.
+        assert_eq!(Status::Shell.event_kind(), K::Background);
         assert_eq!(Status::Idle.event_kind(), K::HumanInputRequired(N::IdlePrompt));
         assert_eq!(Status::Waiting.event_kind(), K::HumanInputRequired(N::PermissionPrompt));
     }

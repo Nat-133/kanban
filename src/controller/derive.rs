@@ -6,6 +6,7 @@ pub fn derive(events: &[WorkerEvent]) -> AgentPhase {
     match events.last().map(|e| &e.kind) {
         None => AgentPhase::Pending,
         Some(WorkerEventKind::Started | WorkerEventKind::Working) => AgentPhase::Working,
+        Some(WorkerEventKind::Background) => AgentPhase::Background,
         Some(WorkerEventKind::HumanInputRequired(Notification::PermissionPrompt)) => AgentPhase::WaitingHuman,
         Some(WorkerEventKind::HumanInputRequired(Notification::IdlePrompt)) => AgentPhase::Idle,
         Some(WorkerEventKind::Completed) => AgentPhase::Exited,
@@ -50,6 +51,13 @@ mod tests {
             "  - {type: human_input_required, source: h, notificationType: permission_prompt, observedAt: \"2026-06-17T10:00:00Z\"}\n  - {type: working, source: c, observedAt: \"2026-06-17T10:01:00Z\"}\n");
         assert_eq!(derive(&e), AgentPhase::Working);
         assert!(!AgentPhase::Working.needs_human_input());
+    }
+
+    #[test]
+    fn background_is_its_own_phase_and_needs_no_human() {
+        let e = events("  - {type: background, source: c, observedAt: \"2026-06-17T10:00:00Z\"}\n");
+        assert_eq!(derive(&e), AgentPhase::Background);
+        assert!(!AgentPhase::Background.needs_human_input());
     }
 
     #[test]

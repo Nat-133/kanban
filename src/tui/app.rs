@@ -146,7 +146,7 @@ impl App {
         self.snapshot
             .sessions
             .iter()
-            .any(|s| s.phase == crate::model::AgentPhase::Working)
+            .any(|s| matches!(s.phase, crate::model::AgentPhase::Working | crate::model::AgentPhase::Background))
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -827,6 +827,10 @@ mod tests {
         let mut working = snap();
         working.sessions = vec![SessionView { task: TaskId::new(1), phase: AgentPhase::Working }];
         assert!(App::new(working).any_working());
+        // A background shell task has a spinner on screen too, so it must tick.
+        let mut background = snap();
+        background.sessions = vec![SessionView { task: TaskId::new(1), phase: AgentPhase::Background }];
+        assert!(App::new(background).any_working());
     }
 
     #[test]

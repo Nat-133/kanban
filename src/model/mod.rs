@@ -263,6 +263,10 @@ pub struct TaskStatus {
 pub enum WorkerEventKind {
     Started,
     Working,
+    /// The agent's turn is over but a shell task it started in the background
+    /// (a dev server, a long build or analysis) is still running. Still work in
+    /// progress, not a wait on the human.
+    Background,
     HumanInputRequired(Notification),
     Completed,
     /// The session ended without the human deliberately closing it — a crash, a
@@ -284,6 +288,8 @@ pub enum Notification {
 pub enum AgentPhase {
     Pending,
     Working,
+    /// See [`WorkerEventKind::Background`].
+    Background,
     WaitingHuman,
     Idle,
     /// The agent exited cleanly. The task is not finished by this: done is the
@@ -314,7 +320,7 @@ pub struct WorkerEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RawEventType { Started, Working, HumanInputRequired, Completed, Interrupted, Failed }
+enum RawEventType { Started, Working, Background, HumanInputRequired, Completed, Interrupted, Failed }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -348,6 +354,7 @@ impl TryFrom<RawWorkerEvent> for WorkerEvent {
             (_, Some(_)) => return Err(EventError::UnexpectedNotification),
             (T::Started, None) => WorkerEventKind::Started,
             (T::Working, None) => WorkerEventKind::Working,
+            (T::Background, None) => WorkerEventKind::Background,
             (T::Completed, None) => WorkerEventKind::Completed,
             (T::Interrupted, None) => WorkerEventKind::Interrupted,
             (T::Failed, None) => WorkerEventKind::Failed,
@@ -361,6 +368,7 @@ impl From<WorkerEvent> for RawWorkerEvent {
         let (event_type, notification_type) = match e.kind {
             WorkerEventKind::Started => (RawEventType::Started, None),
             WorkerEventKind::Working => (RawEventType::Working, None),
+            WorkerEventKind::Background => (RawEventType::Background, None),
             WorkerEventKind::HumanInputRequired(n) => (RawEventType::HumanInputRequired, Some(n)),
             WorkerEventKind::Completed => (RawEventType::Completed, None),
             WorkerEventKind::Interrupted => (RawEventType::Interrupted, None),
@@ -845,6 +853,16 @@ workers:
         let e2: WorkerEvent = serde_yml::from_str(&s).unwrap();
         assert_eq!(e, e2);
         assert_eq!(e.kind, WorkerEventKind::HumanInputRequired(Notification::PermissionPrompt));
+    }
+
+    #[test]
+    fn background_event_round_trips_through_yaml() {
+        let yaml = "type: background\nsource: claude-agents\nobservedAt: \"2026-06-17T10:30:00Z\"\n";
+        let e: WorkerEvent = serde_yml::from_str(yaml).unwrap();
+        assert_eq!(e.kind, WorkerEventKind::Background);
+        let s = serde_yml::to_string(&e).unwrap();
+        assert!(s.contains("type: background"), "{s}");
+        assert_eq!(serde_yml::from_str::<WorkerEvent>(&s).unwrap(), e);
     }
 
     #[test]

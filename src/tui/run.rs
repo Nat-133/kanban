@@ -26,7 +26,8 @@ use std::time::Duration;
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
-/// Spinner animation cadence — how often the `Working` spinner advances a frame.
+/// Spinner animation cadence — how often the `Working` and `Background` spinners
+/// advance a frame.
 /// Only ticks while a worker is actually working (see `App::any_working`); the
 /// loop otherwise blocks on real events, so an idle board costs nothing.
 const SPINNER_TICK: Duration = Duration::from_millis(60);

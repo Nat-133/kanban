@@ -23,7 +23,7 @@ const STALE_AFTER: time::Duration = time::Duration::seconds(30);
 /// already found interrupted, or never started.
 fn claims_to_be_running(phase: AgentPhase) -> bool {
     match phase {
-        AgentPhase::Working | AgentPhase::WaitingHuman | AgentPhase::Idle => true,
+        AgentPhase::Working | AgentPhase::Background | AgentPhase::WaitingHuman | AgentPhase::Idle => true,
         AgentPhase::Pending | AgentPhase::Exited | AgentPhase::Interrupted | AgentPhase::Failed => false,
     }
 }
@@ -125,6 +125,16 @@ mod tests {
         // Unfinished work: the card stays where it was, it does not advance.
         assert_eq!(column_of(&root, id).as_deref(), Some("doing"));
         assert_eq!(store::load_state(&root, id).unwrap().unwrap().source, "liveness-sweep");
+    }
+
+    #[test]
+    fn a_dead_agent_with_only_a_background_task_is_interrupted() {
+        // Background still claims a live agent, so a stale beat must catch it.
+        let (_d, root, id) = working_session();
+        store::set_state_for_test(&root, id, WorkerEventKind::Background);
+        beat_long_ago(&root, id);
+        assert!(reconcile_liveness(&root).unwrap());
+        assert_eq!(events::session_phase(&root, id).unwrap(), AgentPhase::Interrupted);
     }
 
     #[test]
